@@ -65,6 +65,11 @@ def _row_to_values(item: dict, columns: List[Tuple[str, str]], wh_label: str) ->
             values.append(_text(raw.get("计划跟踪号")))
         elif key == "unit":
             values.append(_text(item.get("stock_unit") or raw.get("产品单位") or raw.get("库存主单位")))
+        elif key == "inbound_at":
+            # 入库时间只到日期（源表多是 YYYY-MM-DD）；无该数据的来源留空，不写成 '-'，
+            # 否则 Excel 里会混进字符串，影响用户做日期筛选
+            ts = item.get("inbound_at")
+            values.append(ts.strftime("%Y-%m-%d") if isinstance(ts, datetime) else _text(ts))
         elif key == "imported_at":
             ts = item.get("imported_at")
             if isinstance(ts, datetime):

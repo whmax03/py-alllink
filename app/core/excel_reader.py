@@ -20,6 +20,7 @@ Excel 读取服务 — 读取 ERP 数据源目录下的所有库存 Excel 文件
 import os
 import logging
 import openpyxl
+from datetime import datetime, timedelta
 from typing import List, Dict, Any, Optional
 
 logger = logging.getLogger(__name__)
@@ -56,6 +57,55 @@ def _to_str(val) -> Optional[str]:
     return s if s else None
 
 
+# 入库时间可能出现的几种格式（字米美国是 YYYY-MM-DD，Shopee 印尼带时分秒）
+_INBOUND_TIME_FORMATS = (
+    "%Y-%m-%d %H:%M:%S",
+    "%Y-%m-%d %H:%M",
+    "%Y-%m-%dT%H:%M:%S",
+    "%Y-%m-%d",
+    "%Y/%m/%d %H:%M:%S",
+    "%Y/%m/%d",
+)
+
+
+def _to_datetime(val) -> Optional[datetime]:
+    """
+    把源表里的「入库时间」单元格解析成 datetime。
+
+    容错原则：解析不出来就返回 None，绝不抛异常 ——
+    单个单元格格式异常不应该让整批导入失败（导入是批量操作，一条坏数据不能拖垮全局）。
+    额外处理：
+      - Excel 可能把它读成 datetime 对象（openpyxl 对真日期单元格就是这样）→ 直接用
+      - Excel 日期序列号（float，如 45000）→ 按 1899-12-30 起算转换
+      - 字符串带多余空白 / 全角空格 → 先清洗再解析
+    """
+    if val is None or isinstance(val, bool):
+        return None
+
+    # 真日期单元格：openpyxl 直接给 datetime
+    if isinstance(val, datetime):
+        return val
+
+    # Excel 日期序列号（float/int）：1900 日期系统以 1899-12-30 为基准
+    if isinstance(val, (int, float)):
+        try:
+            if 1 <= float(val) <= 2958465:  # 合法 Excel 日期范围
+                return datetime(1899, 12, 30) + timedelta(days=float(val))
+        except (ValueError, OverflowError):
+            return None
+        return None
+
+    s = str(val).strip().replace("\u3000", " ").replace(" ", " ")
+    if not s:
+        return None
+    for fmt in _INBOUND_TIME_FORMATS:
+        try:
+            return datetime.strptime(s, fmt)
+        except ValueError:
+            continue
+    return None
+
+
 def _read_excel(file_path: str) -> List[tuple]:
     """读取 Excel 文件所有行（支持 .xlsx），返回 (header, data_rows) 的列表"""
     if file_path.endswith(".xls"):
@@ -73,6 +123,28 @@ def _read_excel(file_path: str) -> List[tuple]:
         rows = list(ws.iter_rows(values_only=True))
         wb.close()
         return rows
+
+
+def _read_excel_sheets(file_path: str, names: Optional[List[str]] = None) -> Dict[str, List[tuple]]:
+    """
+    读取 Excel 中所有 Sheet（或指定的几个），返回 {sheet名: [行元组, ...]}。
+
+    只读模式必须遍历 wb.worksheets —— 用 wb[名字] 会让 openpyxl 在建索引时
+    把整个工作簿实体化，read_only 的流式读取优势就没了。
+    """
+    if not file_path.endswith(".xlsx"):
+        # .xls 由 xlrd 走另一条路径，这里只处理 xlsx
+        return {}
+    wb = openpyxl.load_workbook(file_path, read_only=True, data_only=True)
+    try:
+        sheets = {}
+        for ws in wb.worksheets:
+            if names and ws.title not in names:
+                continue
+            sheets[ws.title] = list(ws.iter_rows(values_only=True))
+        return sheets
+    finally:
+        wb.close()
 
 
 def _parse_rows(rows: list, expected_header_len: int = None) -> List[dict]:
@@ -132,6 +204,140 @@ def _group_by_sku_merged(parsed: List[dict], key_field: str = "sku") -> List[dic
                         g[f] = d.get(f)
                         break
     return groups
+
+
+def pick_inbound_time(rows: List[dict],
+                      time_field: str = "入库时间",
+                      qty_fields: tuple = ("库存", "库存总数")) -> Optional[datetime]:
+    """
+    从「纵向展开」的多个批次行里挑一个入库时间作为该库存行的代表值。
+
+    取值规则（有货优先）：
+      1. 优先取「库存 > 0」的批次里入库最早的那个 —— 这才是真正压仓、最该被关注的那批
+      2. 若所有批次库存都是 0（已全部售罄），退化为取全部批次里入库最早的
+      3. 一个可解析的入库时间都没有 → None
+
+    为什么不用「最新批次」：最新批次往往刚进仓、还没开始压货，
+    用它排序会让「压了一年的老库存」看起来像新货，失去排序意义。
+
+    rows: 原始批次行列表（每行含 入库时间 与 库存 字段，续行业务字段为空属正常）
+    """
+    parsed = []  # [(datetime, qty)]
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        dt = _to_datetime(row.get(time_field))
+        if dt is None:
+            continue
+        qty = None
+        for f in qty_fields:
+            if row.get(f) is not None and str(row.get(f)).strip() != "":
+                qty = _to_float(row.get(f))
+                if qty is not None:
+                    break
+        parsed.append((dt, qty or 0))
+
+    if not parsed:
+        return None
+
+    in_stock = [dt for dt, qty in parsed if qty > 0]
+    return min(in_stock) if in_stock else min(dt for dt, _ in parsed)
+
+
+# ========== 字米前置转运仓：明细 Sheet 按 (sku, 货架) 回填 ==========
+
+def _norm_key(val) -> str:
+    """
+    匹配键归一化：去空白、统一大写。
+
+    sku 在不同文件里大小写可能不一致（ALUS-FS01-1 / alus-fs01-1），
+    货架号也可能带空格；不归一化会出现「明明有却匹配不上」。
+    """
+    s = _to_str(val)
+    if not s:
+        return ""
+    return "".join(s.split()).upper()
+
+
+def build_detail_index(detail_parsed: List[dict]) -> Dict[tuple, dict]:
+    """
+    把「库存明细信息」Sheet 按 (sku, 货架) 聚合成索引。
+
+    **严格按源表原样保留，不做任何去重/折叠。**
+    源表一个 (sku, 货架) 组合平均 18 行、最多 820 行，其中绝大多数是九个字段完全相同的
+    重复行（ERP 导出时的笛卡尔积）。业务上确认「源表给什么就存什么」，
+    所以这里逐行保留，行序也与源表一致（不做排序），便于回溯原始 Excel。
+
+    注意：因此一条库存的 raw_data.rows 可能很大（极端 130KB），
+    raw_data 列的字段类型必须能容纳（MySQL LONGTEXT），且列表接口绝不能整行返回。
+
+    返回: {(SKU归一化, 货架归一化): {"rows": [...], "inbound_ids": [...]}}
+    """
+    buckets: Dict[tuple, dict] = {}
+    for d in detail_parsed:
+        sku_key = _norm_key(d.get("sku"))
+        shelf_key = _norm_key(d.get("货架"))
+        if not sku_key:
+            continue
+        bucket = buckets.setdefault((sku_key, shelf_key), {"rows": []})
+        bucket["rows"].append({
+            "入库ID": _to_str(d.get("入库ID")),
+            "箱唛号": _to_str(d.get("箱唛号")),
+            "sku": _to_str(d.get("sku")),
+            "产品数量": _to_str(d.get("产品数量")),
+            "产品代码": _to_str(d.get("产品代码")),
+            "状态": _to_str(d.get("状态")),
+            "货架": _to_str(d.get("货架")),
+            "入库时间": _to_str(d.get("入库时间")),
+            "存放天数": _to_str(d.get("存放天数")),
+        })
+    return buckets
+
+
+def _build_detail_index_from_sheets(sheets: Dict[str, List[tuple]]) -> Dict[tuple, dict]:
+    """
+    从已读出的所有 Sheet 里找到「库存明细信息」并建索引。
+
+    识别方式看表头而不是看名字：只要某个 Sheet 同时含 入库ID / sku / 货架 / 入库时间
+    就当作明细表 —— 客户换个 Sheet 名（「库存明细」「明细信息」）也不用改代码。
+    """
+    if not sheets:
+        return {}
+    first_name = next(iter(sheets))
+    for name, rows in sheets.items():
+        if name == first_name or not rows:
+            continue
+        header = {_to_str(h) for h in rows[0] if h is not None}
+        if {"入库ID", "sku", "货架", "入库时间"} <= header:
+            parsed = _parse_rows(rows)
+            index = build_detail_index(parsed)
+            logger.info("明细 Sheet「%s」: %d 行 → %d 个 (sku,货架) 组合",
+                        name, len(parsed), len(index))
+            return index
+    return {}
+
+
+def _pick_from_detail(bucket: dict) -> dict:
+    """
+    从明细批次里取出入库ID列表与代表入库时间。
+
+    入库ID 按出现顺序去重 —— 这里只做「列表去重」用于展示批次号，
+    源表行本身仍原样保留在 raw_data.rows 里（不去重）。
+    """
+    rows = bucket.get("rows") or []
+    inbound_ids = []
+    seen = set()
+    for r in rows:
+        iid = r.get("入库ID")
+        if iid and iid not in seen:
+            seen.add(iid)
+            inbound_ids.append(iid)
+    times = [r.get("入库时间") or "" for r in rows if r.get("入库ID") or r.get("入库时间")]
+    return {
+        "inbound_ids": inbound_ids,
+        "inbound_times": times,
+        "inbound_at": pick_inbound_time(rows, qty_fields=("产品数量",)),
+    }
 
 
 # ========== 国内仓 ==========
@@ -342,6 +548,8 @@ def read_shopee_inventory() -> List[Dict[str, Any]]:
                     "frozen_qty": 0,
                     "outbound_qty": _to_float(d.get("待发货量")) or 0,
                     "inbound_qty": _to_float(d.get("在途量")) or 0,
+                    # 印尼表每行只有一个入库时间（含时分秒），直接落库
+                    "inbound_at": _to_datetime(d.get("入库时间")),
                     "raw_data": {k: _to_str(v) for k, v in d.items()},
                 })
         else:
@@ -440,7 +648,19 @@ def read_amazon_inventory() -> List[Dict[str, Any]]:
             continue
         wh_type = os.path.splitext(fname)[0]
         logger.info("读取亚马逊: %s", fname)
-        rows = _read_excel(file_path)
+
+        # 字米前置转运仓这类文件有两个 Sheet：
+        #   ① 库存信息     — 一行 = 一个 (SKU, 货架) 的库存汇总
+        #   ② 库存明细信息 — 一行 = 一个入库批次（同一批次会横向重复几十行，需要去重）
+        # 明细表要按 (sku, 货架) 挂到对应库存行的 raw_data.rows 上，
+        # 所以这里一次性把两个 Sheet 都读出来，后面按表头决定用不用得上。
+        sheets = _read_excel_sheets(file_path)
+        if sheets:
+            sheet_names = list(sheets.keys())
+            rows = sheets[sheet_names[0]]
+        else:  # .xls 或异常情况退回原逻辑
+            sheet_names = []
+            rows = _read_excel(file_path)
 
         # 不同文件表头不同，需要兼容处理
         parsed = _parse_rows(rows)
@@ -480,6 +700,9 @@ def read_amazon_inventory() -> List[Dict[str, Any]]:
                     "outbound_qty": _to_float(g.get("出库(已出库/出库数/冻结数)")) or 0,
                     "inbound_qty": 0,
                     "inbound_ids": inbound_ids,
+                    # 一个 SKU 可能有多个入库批次，代表值取「有库存的批次中入库最早的那个」
+                    # （= 真正压仓的那批）；全部批次的库存都是 0 时退回取最早批次。
+                    "inbound_at": pick_inbound_time(g.get("_raw_rows") or []),
                     "raw_data": {
                         "rows": [
                             {k: _to_str(v) for k, v in row.items() if not k.startswith("_")}
@@ -492,10 +715,19 @@ def read_amazon_inventory() -> List[Dict[str, Any]]:
                 })
 
         elif "客户" in first and "箱唛号" in first:
-            # 字米前置转运仓美国 — Sheet: 库存信息
+            # 字米前置转运仓美国 — Sheet ①: 库存信息（一行 = 一个 SKU + 货架）
+            # 另有 Sheet ②「库存明细信息」按 (sku, 货架) 提供入库批次，
+            # 挂到 raw_data.rows 上供前端库存详情弹窗展示。
+            detail_index = _build_detail_index_from_sheets(sheets)
+            matched = 0
             for d in parsed:
                 country = _to_str(d.get("国家")) or ""
                 wh_name = _to_str(d.get("仓库")) or ""
+                shelf = _to_str(d.get("货架"))
+                bucket = detail_index.get((_norm_key(d.get("sku")), _norm_key(shelf))) or {}
+                if bucket.get("rows"):
+                    matched += 1
+                detail = _pick_from_detail(bucket)
                 result.append({
                     "warehouse": {
                         "name": f"亚马逊-{country}-{wh_name}",
@@ -514,8 +746,23 @@ def read_amazon_inventory() -> List[Dict[str, Any]]:
                     "frozen_qty": _to_float(d.get("冻结")) or 0,
                     "outbound_qty": 0,
                     "inbound_qty": 0,
-                    "raw_data": {k: _to_str(v) for k, v in d.items()},
+                    "inbound_ids": detail["inbound_ids"],
+                    "inbound_at": detail["inbound_at"],
+                    "raw_data": {
+                        # 首行 = 库存信息原样（保留全部列）
+                        # 其后 = 「库存明细信息」Sheet 的全部原始行，严格不去重、不排序
+                        "rows": [{k: _to_str(v) for k, v in d.items()}]
+                                + bucket.get("rows", []),
+                        "入库ID列表": detail["inbound_ids"],
+                        "入库时间列表": detail["inbound_times"],
+                        "入库批次数": len(detail["inbound_ids"]),
+                        "明细行数": len(bucket.get("rows", [])),
+                        "货架": shelf,
+                    },
                 })
+            logger.info("字米前置转运仓 %s: %d 行，明细匹配 %d 行，明细 Sheet=%s",
+                        fname, len(parsed), matched,
+                        [n for n in sheet_names if n != (sheet_names[0] if sheet_names else "")])
 
         elif "产品条码" in first or "sku" in first or "SKU" in first:
             # 亚马逊标准格式（VC海外仓德国站/派速捷德国/中邮德国/中邮英国）

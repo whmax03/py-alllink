@@ -4,22 +4,29 @@
 """
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
-from sqlalchemy.orm import Session
-from typing import Optional
+from sqlalchemy.orm import Session, joinedload
+from typing import Dict, Optional
 from datetime import datetime
 from urllib.parse import quote
+import json
 
 from app.database import get_db
 from app.core.excel_reader import read_all_inventory
+from app.core.excel_reader import pick_inbound_time
 from app.core.security import get_current_user, require_permission
 from app.core.inventory_export import export_inventory_xlsx, write_export_log
 from app.crud import inventory as crud_inventory
 from app.crud import rbac as crud_rbac
+from app.models.inventory import Inventory
 from app.schemas.inventory import ImportResult
 from app.models.user import User
 from app.core.owner_backfill import refresh_owner_map, apply_owner_backfill
 
 router = APIRouter(prefix="/inventory", tags=["库存管理"])
+
+# 导入「行数骤降」保护阈值：本次读取行数低于现有在架行数的该比例时中止导入。
+# 场景：数据源文件缺失、Excel 被截断、读取到空 sheet —— 不保护的话会把大量库存误标为已下架。
+MIN_IMPORT_RATIO = 0.5
 
 
 # ========== 导入接口 ==========
@@ -31,20 +38,33 @@ def import_all(
 ):
     """
     一键读取 ERP 数据源目录下所有 Excel 文件并导入。
-    自动创建仓库记录、商品记录、SKU 映射、库存记录。
-    每次导入前清空旧库存数据（保留仓库/商品/SKU映射）。
-    金蝶数据已从海外仓迁移到国内仓，导入前会清理旧的海外仓金蝶仓库记录。
+
+    导入方式为 **upsert（有则更新、无则新增）**，不再整表清空重建：
+      - 同一业务键的库存行 id 保持不变，备注 / 责任人原样保留
+      - 数量与导入时间刷新为本次数据
+      - 本次 Excel 中消失的行标记为「已下架」，数据保留可查
+
+    安全保护：若本次读到的行数不足现有在架行的一半，直接中止导入（多半是文件缺失或读错），
+    避免一次异常导入把大量库存误标为下架。
     """
     try:
         data = read_all_inventory()
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"读取Excel失败: {str(e)}")
 
-    # 清空前备份备注：仓库+SKU 相同的行导入后自动保留
-    remark_backup = crud_inventory.backup_remarks(db)
+    new_rows = len(data.get("domestic", [])) + len(data.get("overseas", []))
+    if new_rows == 0:
+        raise HTTPException(status_code=400, detail="未读取到任何库存数据，已中止导入")
 
-    # 清空旧库存
-    deleted = crud_inventory.delete_all_inventory(db)
+    before = crud_inventory.count_active_inventory(db)
+    if before > 0 and new_rows < before * MIN_IMPORT_RATIO:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"本次仅读取到 {new_rows} 行，远少于当前在架的 {before} 行，已中止导入。"
+                f"请检查数据源文件是否缺失；确认无误后可调整阈值或改用分仓导入。"
+            ),
+        )
 
     # 清理旧的海外仓金蝶仓库记录（金蝶已迁移到国内仓）
     from app.models.inventory import Warehouse
@@ -57,25 +77,27 @@ def import_all(
     if jindie_wh_count:
         db.flush()
 
-    # 批量导入
+    # upsert 导入（保留 id / 备注 / 责任人；消失的行标记下架）
     stats = crud_inventory.batch_import(db, data)
 
-    # 责任人回填：导入清空重建后，按 sku_owner_map 自动补回（幂等覆盖式）
+    # 责任人回填：按映射表统一重算（手工改过的责任人会被映射表覆盖，属预期）
     owner_stats = apply_owner_backfill(db)
 
-    # 备注恢复：仓库+SKU 相同的行回填（数据相同保留备注）
-    remark_restored = crud_inventory.restore_remarks(db, remark_backup)
-
     return {
-        "deleted_old": deleted,
         "deleted_jindie_warehouses": jindie_wh_count,
         "imported": stats["total"],
+        "inserted": stats["inserted"],
+        "updated": stats["updated"],
+        "deactivated": stats["deactivated"],
         "warehouses": stats["warehouses"],
         "goods": stats["goods"],
         "sku_mappings": stats["sku_mappings"],
         "owner_backfilled": owner_stats["updated"],
-        "remark_restored": remark_restored,
-        "message": f"成功导入 {stats['total']} 条库存（仓库 {stats['warehouses']} 个，商品 {stats['goods']} 个，清理旧金蝶海外仓 {jindie_wh_count} 个，责任人回填 {owner_stats['updated']} 行，备注保留 {remark_restored} 行）",
+        "message": (
+            f"成功导入 {stats['total']} 条库存（新增 {stats['inserted']} 条、更新 {stats['updated']} 条，"
+            f"新下架 {stats['deactivated']} 条；仓库 {stats['warehouses']} 个，商品 {stats['goods']} 个，"
+            f"清理旧金蝶海外仓 {jindie_wh_count} 个，责任人回填 {owner_stats['updated']} 行）"
+        ),
     }
 
 
@@ -84,7 +106,14 @@ def import_domestic(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_permission("data:import")),
 ):
-    """仅导入国内仓数据（金蝶+澳霖），使用高性能批量导入"""
+    """
+    仅导入国内仓数据（金蝶+澳霖）。
+
+    走与 import-all 相同的 upsert 流程，因此：
+      - 国内仓已有行的 id / 备注 / 责任人保留，数量与导入时间刷新
+      - 国内仓本次缺失的行标记为已下架
+      - **不会影响海外仓数据**（只比对 domestic 范围内的现有行）
+    """
     from app.core.excel_reader import read_domestic_inventory
     try:
         items = read_domestic_inventory()
@@ -93,12 +122,27 @@ def import_domestic(
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"读取Excel失败: {str(e)}")
 
+    if not items:
+        raise HTTPException(status_code=400, detail="未读取到任何国内仓数据，已中止导入")
+
+    before = crud_inventory.count_active_inventory(db, wh_types=["domestic"])
+    if before > 0 and len(items) < before * MIN_IMPORT_RATIO:
+        raise HTTPException(
+            status_code=400,
+            detail=f"本次仅读取到 {len(items)} 行，远少于当前在架的 {before} 行，已中止导入，请检查数据源文件。",
+        )
+
     data = {"domestic": items, "overseas": []}
-    stats = crud_inventory.batch_import(db, data)
+    # 只比对国内仓现有行：海外仓不参与，避免被误判为「本次消失」而标成下架
+    stats = crud_inventory.batch_import(db, data, scope_wh_types=["domestic"])
+    owner_stats = apply_owner_backfill(db)
     return ImportResult(
         warehouse_type="国内仓", total_rows=len(items),
         imported_rows=stats["total"], skipped_rows=0,
-        message=f"成功导入 {stats['total']} 条（仓库 {stats['warehouses']} 个，商品 {stats['goods']} 个）",
+        message=(
+            f"成功导入 {stats['total']} 条（新增 {stats['inserted']}、更新 {stats['updated']}、"
+            f"新下架 {stats['deactivated']}；责任人回填 {owner_stats['updated']} 行）"
+        ),
     )
 
 
@@ -195,8 +239,9 @@ def list_domestic(
     platform: Optional[str] = Query(None, description="按平台筛选: 金蝶/澳霖"),
     country: Optional[str] = Query(None, description="按国家筛选"),
     warehouse_type: Optional[str] = Query(None, description="按数据来源文件名筛选"),
-    sort_by: Optional[str] = Query(None, description="排序字段，目前支持 stock_qty"),
+    sort_by: Optional[str] = Query(None, description="排序字段，支持 stock_qty / inbound_at"),
     sort_order: Optional[str] = Query(None, description="排序方向: asc/desc"),
+    include_inactive: bool = Query(False, description="是否包含已下架库存（默认只看在架）"),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -207,6 +252,7 @@ def list_domestic(
     - warehouse_type: 按数据来源文件名筛选
     - sku: 模糊搜索SKU或名称
     - sort_by + sort_order: 排序（如 stock_qty + asc 按可用库存升序）
+    - include_inactive: 是否把「已下架」的行也查出来（默认不含）
     返回数据按当前用户角色平台权限强制过滤。
     """
     allowed = crud_rbac.get_visible_platforms(db, current_user.id)
@@ -215,6 +261,7 @@ def list_domestic(
         wh_type="domestic", platform=platform, country=country,
         warehouse_type=warehouse_type, allowed_platforms=allowed,
         sort_by=sort_by, sort_order=sort_order,
+        is_active=None if include_inactive else True,
     )
     return {"list": items, "total": total, "totalStock": stock_sum,
             "warehouseCount": wh_count, "totalSkuNum": sku_num,
@@ -229,8 +276,9 @@ def list_overseas(
     platform: Optional[str] = Query(None, description="按平台筛选: eBay/Shopee/Tiktok/亚马逊"),
     country: Optional[str] = Query(None, description="按国家筛选: 泰国/马来西亚/英国 等"),
     warehouse_type: Optional[str] = Query(None, description="按数据来源文件名筛选: 中邮英国/AU仓库/泰国 等"),
-    sort_by: Optional[str] = Query(None, description="排序字段，目前支持 stock_qty"),
+    sort_by: Optional[str] = Query(None, description="排序字段，支持 stock_qty / inbound_at"),
     sort_order: Optional[str] = Query(None, description="排序方向: asc/desc"),
+    include_inactive: bool = Query(False, description="是否包含已下架库存（默认只看在架）"),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
@@ -240,6 +288,7 @@ def list_overseas(
     - warehouse_type: 按数据来源文件名筛选（如 "中邮英国" 对应 海外仓/亚马逊/中邮英国.xlsx）
     - sku: 模糊搜索SKU或名称
     - sort_by + sort_order: 排序（如 stock_qty + desc 按可用库存降序）
+    - include_inactive: 是否把「已下架」的行也查出来（默认不含）
     返回数据按当前用户角色平台权限强制过滤。
     """
     allowed = crud_rbac.get_visible_platforms(db, current_user.id)
@@ -248,10 +297,120 @@ def list_overseas(
         wh_type="overseas", platform=platform, country=country,
         warehouse_type=warehouse_type, allowed_platforms=allowed,
         sort_by=sort_by, sort_order=sort_order,
+        is_active=None if include_inactive else True,
     )
     return {"list": items, "total": total, "totalStock": stock_sum,
             "warehouseCount": wh_count, "totalSkuNum": sku_num,
             "pageNo": pageNo, "pageSize": pageSize}
+
+
+# ========== 库存详情（按入库批次展开） ==========
+
+def _to_num(val) -> float:
+    """批次数量转数字参与求和；'-' / 空 / 非数字一律按 0，不让脏数据把接口打挂"""
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+@router.get("/detail/{inventory_id}", summary="查询单条库存的入库批次明细")
+def inventory_detail(
+    inventory_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """
+    返回某条库存的入库批次列表，供前端「库存详情」弹窗使用。
+
+    列表接口为了减小返回体，raw_data.rows 只带第一行（业务字段），
+    批次明细集中在这里返回。
+
+    兼容两种数据来源：
+      - 字米前置转运仓美国：raw_data.rows[1:] 每行是一个批次（入库ID/产品数量/入库时间/存放天数）
+      - 字米美国：raw_data.rows 每行是一个批次（入库ID/库存/入库时间/存放天数）
+    统一输出 {inbound_id, qty, inbound_time, days}，前端不必区分来源。
+    """
+    inv = db.query(Inventory).options(joinedload(Inventory.warehouse)).filter(Inventory.id == inventory_id).first()
+    if not inv:
+        raise HTTPException(status_code=404, detail="库存记录不存在")
+
+    # 数据权限：与列表同源校验，防止靠猜 id 越权查看其他平台数据
+    allowed = crud_rbac.get_visible_platforms(db, current_user.id)
+    if allowed is not None:
+        platform = inv.warehouse.platform if inv.warehouse else None
+        if platform not in allowed:
+            raise HTTPException(status_code=403, detail="无权查看该库存")
+
+    raw = {}
+    if inv.raw_data:
+        try:
+            raw = json.loads(inv.raw_data) or {}
+        except (ValueError, TypeError):
+            raw = {}
+    rows = raw.get("rows") if isinstance(raw.get("rows"), list) else []
+    # 汇总行的货架：字米前置转运仓的批次行自带「货架」，字米美国的源表没有货架列
+    # （只有「国家(仓库)」），此时退回汇总行/raw_data 顶层的 货架，拿不到就显示 '-'。
+    fallback_shelf = raw.get("货架")
+
+    batches = []
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        inbound_id = r.get("入库ID")
+        inbound_time = r.get("入库时间")
+        # 批次判定必须有「入库ID」或「入库时间」其中之一。
+        # 不能只看数量：字米前置转运仓的 rows[0] 是库存汇总行（带「库存」总数但没有入库ID/时间），
+        # 只按数量判断会把它当成一个批次，弹窗里凭空多出一行「- / 100 / -」。
+        if not inbound_id and not inbound_time:
+            continue
+        qty = r.get("库存") if r.get("库存") not in (None, "") else r.get("产品数量")
+        batches.append({
+            "inbound_id": inbound_id or "-",
+            "shelf": r.get("货架") or fallback_shelf or "-",
+            "qty": qty if qty not in (None, "") else "-",
+            "inbound_time": inbound_time or "-",
+            "days": r.get("存放天数"),
+        })
+
+    # ---- 展示层折叠 ----
+    # 数据库里 raw_data.rows 严格保留源表全部行（业务要求，方便追溯原始 Excel）。
+    # 但源表存在大量完全相同的行为（单个批次最多重复 820 行），原样返回会让弹窗表格
+    # 拉出 800 多行一模一样的数据。这里只在**返回给前端时**按整行内容折叠，并给出 count，
+    # 库里数据不动。
+    folded = []
+    index: Dict[tuple, dict] = {}
+    for b in batches:
+        k = (b["inbound_id"], b["shelf"], b["qty"], b["inbound_time"], b["days"])
+        if k in index:
+            index[k]["count"] += 1
+            continue
+        item = {**b, "count": 1}
+        index[k] = item
+        folded.append(item)
+
+    # 代表入库时间：与导入时同一算法（有货批次里最早的那批），保证列表和弹窗口径一致
+    inbound_at = inv.inbound_at
+    if inbound_at is None and batches:
+        inbound_at = pick_inbound_time(rows, qty_fields=("库存", "产品数量"))
+
+    return {
+        "id": inv.id,
+        "sku": inv.sku,
+        "name_cn": inv.name_cn,
+        "warehouse": {
+            "name": inv.warehouse.name,
+            "warehouse_type": inv.warehouse.warehouse_type,
+            "platform": inv.warehouse.platform,
+        } if inv.warehouse else None,
+        "inbound_at": inbound_at,
+        "shelf": fallback_shelf or (folded[0]["shelf"] if folded else None),
+        "rows": folded,
+        # rawRows：源表原始行数（未折叠）；batchCount：折叠后的批次数
+        "rawRows": len(batches),
+        "batchCount": len(folded),
+        "totalQty": sum(_to_num(b["qty"]) for b in batches),
+    }
 
 
 # ========== 导出接口 ==========

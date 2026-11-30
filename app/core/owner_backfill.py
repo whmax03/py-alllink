@@ -214,9 +214,10 @@ def get_owner_matches(db: Session) -> list:
     return matches
 
 
-def apply_owner_backfill(db: Session) -> dict:
+def apply_owner_backfill(db: Session, commit: bool = True) -> dict:
     """
     按映射表回填 inventory.owner（幂等：覆盖式重算）。
+    commit=False 时只 flush，由调用方控制事务边界（便于整体回滚验证）。
     返回 {"updated": N, "by_path": {path: count}}
     """
     matches = get_owner_matches(db)
@@ -230,7 +231,10 @@ def apply_owner_backfill(db: Session) -> dict:
         invs = db.query(Inventory).filter(Inventory.id.in_(ids)).all()
         for inv in invs:
             inv.owner = owner_by_id[inv.id]
-        db.commit()
+        if commit:
+            db.commit()
+        else:
+            db.flush()
 
     logger.info("责任人回填完成: %d 行 %s", len(matches), by_path)
     return {"updated": len(matches), "by_path": by_path}

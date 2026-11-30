@@ -8,6 +8,7 @@
   4. inventory  — 库存子表（关联仓库 + SKU + 库存数据，靠 warehouse_id 外键）
 """
 from sqlalchemy import Column, Integer, String, Float, DateTime, ForeignKey, Text, Boolean, UniqueConstraint
+from sqlalchemy.dialects.mysql import LONGTEXT
 from sqlalchemy.orm import relationship
 from datetime import datetime
 import json
@@ -128,9 +129,26 @@ class Inventory(Base):
             return []
 
     # 原始数据（存储各平台特有字段，方便追溯）
-    raw_data = Column(Text, nullable=True, comment="原始Excel行数据 JSON")
+    # 用 LONGTEXT 而不是 TEXT：字米前置转运仓按源表原样保留明细（单个 (sku,货架)
+    # 最多 820 行），单条 raw_data 可达 130KB，超过 MySQL TEXT 的 64KB 上限会写失败。
+    # 其他数据库（如本地 SQLite 跑测试）自动降级为 TEXT，LONGTEXT 只是 MySQL 方言。
+    raw_data = Column(
+        Text().with_variant(LONGTEXT(), "mysql"),
+        nullable=True,
+        comment="原始Excel行数据 JSON",
+    )
 
-    imported_at = Column(DateTime, default=datetime.utcnow, comment="导入时间")
+    imported_at = Column(DateTime, default=datetime.utcnow, comment="导入时间（最近一次导入刷新的时刻）")
+
+    # 在架标记：True=本次导入中仍存在；False=本次导入中已消失（下架），保留数据供追溯
+    # 导入走 upsert，不再整表删除，因此 id / 备注 / 责任人 都能稳定保留
+    is_active = Column(Boolean, nullable=False, default=True, index=True,
+                       server_default="1", comment="是否在架（False=已下架）")
+
+    # 入库时间（业务字段）：由导入时从源表解析落库
+    # 仅部分数据源提供：字米美国（多批次取「有货的最早批次」）、Shopee 印尼（单批次）
+    # 其余仓库无此数据，保持 NULL（前端显示 '-'）
+    inbound_at = Column(DateTime, nullable=True, index=True, comment="入库时间")
 
     # 关联
     warehouse = relationship("Warehouse", back_populates="inventories")
