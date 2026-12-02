@@ -76,6 +76,20 @@ def _row_to_values(item: dict, columns: List[Tuple[str, str]], wh_label: str) ->
                 values.append(ts.strftime("%Y-%m-%d %H:%M:%S"))
             else:
                 values.append(_text(ts))
+        elif key == "age_bucket":
+            # eBay 专属：源表「库龄」列（如 121-150天）；旧版表头没有该列，留空
+            values.append(_text(raw.get("库龄")))
+        elif key == "age_max":
+            # eBay 专属：源表「库龄段内最大库龄」列（如 127）；旧版表头没有该列，留空
+            values.append(_text(raw.get("库龄段内最大库龄")))
+        elif key == "age_days":
+            # 欧洲速派捷专属：库龄（天）。多批次取「最大库龄」（最老那批），
+            # 与页面表格口径一致；没有该字段时回退 库龄
+            values.append(_text(raw.get("最大库龄") if raw.get("最大库龄") not in (None, "")
+                                else raw.get("库龄")))
+        elif key == "age_days_list":
+            # 欧洲速派捷专属：各批次库龄分布（升序，如 "37, 92, 151"），单批次时与上面相同
+            values.append(_text(raw.get("库龄列表")))
         else:
             values.append(_text(item.get(key)))
     return values

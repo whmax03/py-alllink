@@ -146,6 +146,197 @@ def import_domestic(
     )
 
 
+@router.post("/import/europe-speedy", summary="仅导入欧洲速派捷库存")
+def import_europe_speedy(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_permission("data:import")),
+):
+    """
+    仅导入「海外仓/欧洲速派捷」下的文件，平台固定为 欧洲速派捷。
+
+    与 import-all 相同的 upsert 语义：
+      - 命中行 id / 备注 / 责任人保留，数量与入库时间刷新
+      - 本次 Excel 中消失的行标记为已下架
+      - **不影响其他平台**（只比对海外仓 + 欧洲速派捷范围内的现有行）
+    """
+    from app.core.excel_reader import read_europe_speedy_inventory
+    try:
+        items = read_europe_speedy_inventory()
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"读取Excel失败: {str(e)}")
+
+    if not items:
+        raise HTTPException(status_code=400, detail="未读取到欧洲速派捷数据，请检查 海外仓/欧洲速派捷 目录")
+
+    data = {"domestic": [], "overseas": items}
+    stats = crud_inventory.batch_import(
+        db, data,
+        scope_wh_types=["overseas"],
+        deactivate_scope_platforms=["欧洲速派捷"],
+    )
+    return {
+        "total_rows": len(items),
+        "totalStock": sum(i.get("stock_qty") or 0 for i in items),
+        "inserted": stats["inserted"],
+        "updated": stats["updated"],
+        "deactivated": stats["deactivated"],
+        "warehouses": sorted({i["warehouse"]["name"] for i in items}),
+        "message": (
+            f"欧洲速派捷导入 {stats['total']} 条（新增 {stats['inserted']}、更新 {stats['updated']}、"
+            f"下架 {stats['deactivated']}），库存合计 {sum(i.get('stock_qty') or 0 for i in items):g}"
+        ),
+    }
+
+
+@router.post("/import/amazon/zhongyou-uk", summary="仅导入亚马逊-中邮英国")
+def import_zhongyou_uk(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_permission("data:import")),
+):
+    """
+    仅导入「海外仓/亚马逊/中邮英国.xlsx」（新版报表）。
+
+    新版表头：库龄分段 / 产品代码 / 产品名称 / 品类 / 仓库 / 入库单单号 / 可用数量 / 库龄 / 上架时间。
+      - 产品代码带门店前缀（11529-YMJD-SZ-03）→ 去掉前缀匹配库里既有 SKU
+      - 同一 (代码, 入库单, 库龄分段) 会因反复上架产生几十行快照，
+        按用户口径**每行都计入库存**（上架时间进业务键）
+      - 下架比对只限定在 亚马逊 / 中邮英国，不影响中邮德国、字米美国等其它仓
+    """
+    from app.core.excel_reader import read_amazon_inventory
+    try:
+        items = [i for i in read_amazon_inventory()
+                 if i["warehouse"].get("warehouse_type") == "中邮英国"]
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"读取Excel失败: {str(e)}")
+
+    if not items:
+        raise HTTPException(status_code=400, detail="未读取到中邮英国数据，请检查文件是否存在")
+
+    stats = crud_inventory.batch_import(
+        db, {"domestic": [], "overseas": items},
+        scope_wh_types=["overseas"],
+        deactivate_scope_platforms=["亚马逊"],
+        deactivate_scope_wh_type_names=["中邮英国"],
+    )
+    total_stock = sum(i.get("stock_qty") or 0 for i in items)
+    return {
+        "total_rows": len(items),
+        "totalStock": total_stock,
+        "skuCount": len({i["sku"] for i in items}),
+        "inserted": stats["inserted"],
+        "updated": stats["updated"],
+        "deactivated": stats["deactivated"],
+        "warehouses": sorted({i["warehouse"]["name"] for i in items}),
+        "message": (
+            f"中邮英国导入 {stats['total']} 条（新增 {stats['inserted']}、更新 {stats['updated']}、"
+            f"下架 {stats['deactivated']}），{len({i['sku'] for i in items})} 个 SKU，库存合计 {total_stock:g}"
+        ),
+    }
+
+
+@router.post("/import/ebay", summary="仅导入 eBay AU/UK 库存")
+def import_ebay(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_permission("data:import")),
+):
+    """
+    仅导入「海外仓/eBay」下的 AU仓库 / UK仓库。
+
+    源表（新版）只提供「在库数量」这一个数量口径，并按**库龄段**把同一
+    仓库+商品编码拆成多行（365天以上 7 件 / 61-90天 120 件 …），
+    因此一行的库存明细 = 一条库存记录，库龄段进入业务键。
+
+    旧库是「一 SKU 一行」且没有库龄字段，业务键对不上，所以这里用
+    regroup_by 按「仓库 + 商品编码」归组重对：
+      - 旧行原地改写成新明细行（id / 备注 / 责任人保留）
+      - 组内新多出来的明细才插入
+      - 源表里整个 SKU 都没出现的旧行 → 标记下架（数据保留可查）
+
+    EWD 仓库在新表里已不存在 → 按规则整体标记下架。
+    """
+    from app.core.excel_reader import read_ebay_inventory
+    try:
+        items = read_ebay_inventory()
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"读取Excel失败: {str(e)}")
+
+    if not items:
+        raise HTTPException(status_code=400, detail="未读取到 eBay 数据，请检查 海外仓/eBay 目录")
+
+    def _group(item: dict) -> tuple:
+        """归组键：仓库名 + 商品编码（仓库名称模糊匹配已在读取阶段归一）"""
+        wh = (item.get("warehouse") or {}).get("name") or ""
+        return (wh.strip().upper(), (item.get("sku") or "").strip().upper())
+
+    stats = crud_inventory.batch_import(
+        db, {"domestic": [], "overseas": items},
+        scope_wh_types=["overseas"],
+        deactivate_scope_platforms=["eBay"],
+        keep_missing=False,
+        regroup_by=_group,
+    )
+    return {
+        "total_rows": len(items),
+        "totalStock": sum(i.get("stock_qty") or 0 for i in items),
+        "inserted": stats["inserted"],
+        "updated": stats["updated"],
+        "deactivated": stats["deactivated"],
+        "warehouses": sorted({i["warehouse"]["name"] for i in items}),
+        "message": (
+            f"eBay 导入 {stats['total']} 条（写入/更新 {stats['updated']}、新增 {stats['inserted']}、"
+            f"下架 {stats['deactivated']}），库存合计 {sum(i.get('stock_qty') or 0 for i in items):g}"
+        ),
+    }
+
+
+@router.post("/import/tiktok", summary="仅导入 Tiktok 泰国/马来库存")
+def import_tiktok(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_permission("data:import")),
+):
+    """
+    仅导入「海外仓/Tiktok」下的 泰国库存.xlsx / 马来库存.xlsx。
+
+    新版表头（2026-12 起）：
+      统计时间 / 主商品ID / 商家内部SKU / 主商品名称 / 主商品规格 / Barcode
+      / 仓库代码 / 库存类型 / 仓内总库存 / 平均库龄 / 总体积 / 0-30天 … 360天以上
+      - 数量口径从旧版的「总库存/可用库存」改为「仓内总库存」
+      - 新增 8 个库龄档位，前端详情弹窗自动切成「库龄分档」视图
+      - 仓库列改名：仓库名称/编码 → 仓库代码
+    旧版表头仍兼容（读取器内部判断）。
+
+    下架比对只限定在 Tiktok 平台，不影响其它平台；其他仓库仍保留备注/责任人。
+    """
+    from app.core.excel_reader import read_tiktok_inventory
+    try:
+        items = read_tiktok_inventory()
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"读取Excel失败: {str(e)}")
+
+    if not items:
+        raise HTTPException(status_code=400, detail="未读取到 Tiktok 数据，请检查 海外仓/Tiktok 目录")
+
+    stats = crud_inventory.batch_import(
+        db, {"domestic": [], "overseas": items},
+        scope_wh_types=["overseas"],
+        deactivate_scope_platforms=["Tiktok"],
+    )
+    total_stock = sum(i.get("stock_qty") or 0 for i in items)
+    return {
+        "total_rows": len(items),
+        "totalStock": total_stock,
+        "skuCount": len({i["sku"] for i in items}),
+        "inserted": stats["inserted"],
+        "updated": stats["updated"],
+        "deactivated": stats["deactivated"],
+        "warehouses": sorted({i["warehouse"]["name"] for i in items}),
+        "message": (
+            f"Tiktok 导入 {stats['total']} 条（新增 {stats['inserted']}、更新 {stats['updated']}、"
+            f"下架 {stats['deactivated']}），{len({i['sku'] for i in items})} 个 SKU，库存合计 {total_stock:g}"
+        ),
+    }
+
+
 @router.post("/owner-map/refresh", summary="刷新责任人映射并回填（读Excel）")
 def owner_map_refresh(
     db: Session = Depends(get_db),
@@ -458,6 +649,12 @@ def _build_export(scope: str, params: dict, db: Session, current_user: User):
 
     columns = crud_inventory.DOMESTIC_EXPORT_COLUMNS if scope == "domestic" \
         else crud_inventory.OVERSEAS_EXPORT_COLUMNS
+    # eBay 专属列（库龄 / 库龄段内最大库龄）：只在该平台导出时追加，与页面表格一致
+    if scope == "overseas" and params.get("platform") == "eBay":
+        columns = list(columns) + list(crud_inventory.EBAY_EXTRA_EXPORT_COLUMNS)
+    # 欧洲速派捷专属列（库龄天数 / 库龄分布）
+    if scope == "overseas" and params.get("platform") == "欧洲速派捷":
+        columns = list(columns) + list(crud_inventory.EUROPE_SPEEDY_EXTRA_EXPORT_COLUMNS)
 
     try:
         buf, row_count = export_inventory_xlsx(

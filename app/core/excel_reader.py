@@ -18,6 +18,7 @@ Excel 读取服务 — 读取 ERP 数据源目录下的所有库存 Excel 文件
    inbound_ids?, raw_data}
 """
 import os
+import re
 import logging
 import openpyxl
 from datetime import datetime, timedelta
@@ -55,6 +56,23 @@ def _to_str(val) -> Optional[str]:
         return None
     s = str(val).strip()
     return s if s else None
+
+
+def _fmt_num(val) -> Optional[str]:
+    """数字转文本：37.0 → '37'，37.5 → '37.5'，None → None（源表库龄是浮点，直接落库会出现 .0）"""
+    if val is None:
+        return None
+    f = _to_float(val)
+    if f is None:
+        return _to_str(val)
+    return str(int(f)) if float(f).is_integer() else str(f)
+
+
+def _fmt_num_list(values) -> Optional[str]:
+    """库龄列表 → '37, 92, 151'；空列表返回 None"""
+    nums = [_fmt_num(v) for v in (values or [])]
+    nums = [n for n in nums if n]
+    return ", ".join(nums) if nums else None
 
 
 # 入库时间可能出现的几种格式（字米美国是 YYYY-MM-DD，Shopee 印尼带时分秒）
@@ -454,26 +472,84 @@ def read_domestic_inventory() -> List[Dict[str, Any]]:
 
 # ========== 海外仓 — eBay ==========
 
+# eBay 仓库串形如 "AUME Warehouse" / "AU Warehouse" / "UKTW Warehouse"，去掉通用后缀取核心代码
+_EBAY_WH_SUFFIX_RE = re.compile(r"\s*warehouse\s*$", re.IGNORECASE)
+
+# 源表里出现过的仓库代码（AU/UK 各自独立维护，长代码优先匹配，避免 'AU' 抢走 'AUME'）
+_EBAY_AU_CODES = ("AUME", "AU")
+_EBAY_UK_CODES = ("UKTW", "UKGF")
+
+
+def _parse_ebay_warehouse(raw, wh_type: str) -> Optional[str]:
+    """
+    'AUME Warehouse' → 'AUME'，'AU Warehouse' → 'AU'，'UKTW Warehouse' → 'UKTW'
+
+    先按文件名（AU仓库 / UK仓库）确定国家，再从仓库串里取出该国家下已知的仓库代码
+    （忽略 Warehouse 后缀与大小写做模糊匹配），都匹配不上时退回原始串。
+
+    注意：新报表已经没有 EWD 仓，AU 国家下只有 AUME 和 AU 两个。
+    早期曾把 'AU Warehouse' 当成 EWD 的别称，是误判，现已去掉。
+    """
+    s = _to_str(raw) or ""
+    core = _EBAY_WH_SUFFIX_RE.sub("", s).strip()
+    up = core.upper()
+    codes = _EBAY_UK_CODES if "UK" in wh_type.upper() else _EBAY_AU_CODES
+    # 长代码优先，避免 'AU' 抢先匹配掉 'AUME'
+    for code in sorted(codes, key=len, reverse=True):
+        if up == code.upper() or up.startswith(code.upper()):
+            return code
+    return core or None
+
+
 def read_ebay_inventory() -> List[Dict[str, Any]]:
-    """读取 eBay AU/UK 仓库文件"""
+    """
+    读取 eBay AU/UK 仓库文件。
+
+    新版表头（2026-12 起）：
+      仓库 / 商品编码 / 中文名称 / 英文名称 / 规格 / 货型 / 库龄 / 库龄段内最大库龄
+      / 在库数量 / 在库体积 / 货值 / 未出库天数 / 未出库天数段 / 近30天平均销量 / DOI / 统计分析日期
+
+    同一 仓库+商品编码 会按**库龄段**拆成多行（如 365天以上 7 件 + 61-90天 120 件），
+    这些行代表不同批次的真实库存，不能合并，所以库龄段进入业务键
+    （复用 inventory_business_key 的「库存类型」槽位），一行 Excel = 一条库存。
+    旧版表头（国家/商品编号/在库库存）仍然兼容。
+    """
     base = os.path.join(ERP_DATA_SOURCE, "海外仓", "eBay")
     result = []
+    if not os.path.isdir(base):
+        return result
 
-    for fname in os.listdir(base) if os.path.isdir(base) else []:
-        if not fname.endswith(".xlsx"):
+    for fname in sorted(os.listdir(base)):
+        if not fname.endswith((".xlsx", ".xls")) or fname.startswith("~$"):
             continue
         file_path = os.path.join(base, fname)
-        # 跳过 Excel 临时文件
-        if fname.startswith("~$"):
-            continue
-        wh_type = os.path.splitext(fname)[0]  # 文件名（不含扩展名）
+        wh_type = os.path.splitext(fname)[0]          # AU仓库 / UK仓库
         logger.info("读取 eBay: %s", fname)
+
         rows = _read_excel(file_path)
         parsed = _parse_rows(rows)
 
         for d in parsed:
-            country = _to_str(d.get("国家")) or ""
-            wh_code = _to_str(d.get("仓库")) or ""
+            is_new = "商品编码" in d
+            sku = _to_str(d.get("商品编码") or d.get("商品编号"))
+            if not sku:
+                continue
+
+            if is_new:
+                # 国家由文件名决定（AU仓库 → AU），表里没有国家列
+                country = "UK" if "UK" in wh_type.upper() else "AU"
+                wh_code = _parse_ebay_warehouse(d.get("仓库"), wh_type)
+                age_bucket = _to_str(d.get("库龄"))          # 211-240天
+                stock = _to_float(d.get("在库数量")) or 0
+                raw = {k: _to_str(v) for k, v in d.items()}
+                raw["_库存类型"] = age_bucket                  # 供业务键使用
+            else:
+                country = _to_str(d.get("国家")) or ""
+                wh_code = _to_str(d.get("仓库"))
+                age_bucket = None
+                stock = _to_float(d.get("在库库存")) or 0
+                raw = {k: _to_str(v) for k, v in d.items()}
+
             result.append({
                 "warehouse": {
                     "name": f"eBay-{country}-{wh_code}",
@@ -483,16 +559,19 @@ def read_ebay_inventory() -> List[Dict[str, Any]]:
                     "country": country,
                     "warehouse_type": wh_type,
                 },
-                "sku": _to_str(d.get("商品编号")),
+                "sku": sku,
                 "name_cn": _to_str(d.get("中文名称")),
                 "name_en": _to_str(d.get("英文名称")),
                 "spec": _to_str(d.get("规格")),
-                "stock_qty": _to_float(d.get("在库库存")) or 0,
-                "available_qty": _to_float(d.get("可用库存")) or 0,
+                # 新版只有「在库数量」一个口径，全部计入可售；待出库/冻结表里没有 → 0
+                "stock_qty": stock,
+                "available_qty": _to_float(d.get("可用库存")) if not is_new else stock,
                 "frozen_qty": _to_float(d.get("返架中")) or 0,
                 "outbound_qty": _to_float(d.get("待出库")) or 0,
                 "inbound_qty": 0,
-                "raw_data": {k: _to_str(v) for k, v in d.items()},
+                # 库龄段：合并业务键时优先取它（见 inventory_business_key）
+                "stock_batch": age_bucket,
+                "raw_data": raw,
             })
 
     logger.info("eBay 读取完成: %d 条", len(result))
@@ -585,7 +664,24 @@ def read_shopee_inventory() -> List[Dict[str, Any]]:
 # ========== 海外仓 — Tiktok ==========
 
 def read_tiktok_inventory() -> List[Dict[str, Any]]:
-    """读取 Tiktok 泰国/马来库存文件"""
+    """
+    读取 Tiktok 泰国/马来库存文件（兼容新旧两版表头）。
+
+    新版表头（2026-12 起，带库龄分档）：
+      统计时间 / 主商品ID / 商家内部SKU / 主商品名称 / 主商品规格 / 是否组合商品
+      / Barcode / 是否启用Barcode为入库商品标签 / 主商品主图链接 / 仓库反馈-包装尺寸(长宽高重)
+      / 仓库代码 / 库存类型 / 仓内总库存 / 平均库龄 / 总体积
+      / 0-30天 … 360天以上（8 个库龄档位）/ 创建人
+    特点：
+      - 仓库列改名为「仓库代码」（旧版是「仓库名称/编码」）
+      - 数量口径只有「仓内总库存」一个（旧版是 平台/自由/总库存 三套 × 可用/在途/占用）
+      - 新增 8 个库龄档位字段，前端据此走「库龄分档」详情视图（hasAgeBuckets 自动识别）
+
+    旧版表头（仍兼容）：
+      仓库名称/编码 / 库存类型 / 总库存/可用库存 …
+
+    业务键里的「库存类型」槽位（良品/非良品）两版一致，用于区分同 SKU 的不同库存性质。
+    """
     base = os.path.join(ERP_DATA_SOURCE, "海外仓", "Tiktok")
     result = []
 
@@ -604,9 +700,19 @@ def read_tiktok_inventory() -> List[Dict[str, Any]]:
 
         rows = _read_excel(file_path)
         parsed = _parse_rows(rows)
+        if not parsed:
+            continue
+        is_new = "仓内总库存" in parsed[0]
 
         for d in parsed:
-            wh_code = _to_str(d.get("仓库名称/编码")) or ""
+            # 新版用「仓库代码」，旧版用「仓库名称/编码」
+            wh_code = _to_str(d.get("仓库代码") or d.get("仓库名称/编码")) or ""
+            if is_new:
+                stock = _to_float(d.get("仓内总库存")) or 0
+                raw = {k: _to_str(v) for k, v in d.items()}
+            else:
+                stock = _to_float(d.get("总库存/可用库存") or d.get("可用库存")) or 0
+                raw = {k: _to_str(v) for k, v in d.items()}
             result.append({
                 "warehouse": {
                     "name": f"Tiktok-{country}-{wh_code}",
@@ -621,19 +727,101 @@ def read_tiktok_inventory() -> List[Dict[str, Any]]:
                 "name_en": None,
                 "spec": _to_str(d.get("主商品规格")),
                 "barcode": _to_str(d.get("Barcode")),
-                "stock_qty": _to_float(d.get("可用库存")) or 0,
-                "available_qty": _to_float(d.get("可用库存")) or 0,
+                # 两版都只有「可售」一个口径；冻结/出库/在途表里没有 → 0
+                "stock_qty": stock,
+                "available_qty": stock,
                 "frozen_qty": 0,
-                "outbound_qty": _to_float(d.get("待出库")) or 0,
+                "outbound_qty": 0,
                 "inbound_qty": 0,
-                "raw_data": {k: _to_str(v) for k, v in d.items()},
+                "raw_data": raw,
             })
+
+    logger.info("Tiktok 读取完成: %d 条", len(result))
 
     logger.info("Tiktok 读取完成: %d 条", len(result))
     return result
 
 
 # ========== 海外仓 — 亚马逊 ==========
+
+# ========== 海外仓 — 亚马逊 ==========
+
+# 中邮英国新版报表的产品代码带门店前缀：11529-YMJD-SZ-03 → YMJD-SZ-03
+_STORE_PREFIX_RE = re.compile(r"^\d{4,6}-(?=.+-)")
+# 仓库串 "UK[英国仓库]" → ("UK", "英国仓库")
+_BRACKET_WH_RE = re.compile(r"^(?P<code>[^\[\]]*?)\s*\[(?P<label>[^\[\]]*)\]\s*$")
+
+
+def _strip_store_prefix(code: str) -> str:
+    """去掉产品代码前的门店号前缀，库里历史 SKU 都不带这个前缀"""
+    return _STORE_PREFIX_RE.sub("", code or "")
+
+
+def _parse_bracket_warehouse(raw) -> tuple:
+    """'UK[英国仓库]' → ('UK', '英国仓库')；无方括号时整串当代码"""
+    s = _to_str(raw) or ""
+    m = _BRACKET_WH_RE.match(s)
+    if m:
+        return m.group("code").strip(), (m.group("label").strip() or None)
+    return s, None
+
+
+def _group_speedy_like_by_sku(parsed: List[dict]) -> List[dict]:
+    """
+    「反复上架快照」型报表按 (仓库 + 产品代码) 合并成一条库存。
+
+    源表形态：同一个 SKU 在一个批次里会被反复上架，每次生成一行，
+    可用数量相同、只有上架时间差几分钟（如中邮英国 YMJD-SZ-03 有 32 行 × 18 件）。
+    这类行不能当成 32 份独立库存展示，需要合并成一行、数量相加（= 567）。
+
+    返回每条包含：
+      raw_code / wh_code / wh_label / name_cn / qty(合计)
+      buckets   — 出现过的库龄分段（去重）
+      inbounds  — 出现过的入库单号（去重）
+      inbound_at— 最早上架时间
+      rows      — 全部原始行（保持源表顺序）
+      first     — 首行的业务字段，供 raw_data 平铺展示
+    """
+    groups: Dict[tuple, Dict[str, Any]] = {}
+    for d in parsed:
+        raw_code = _to_str(d.get("产品代码")) or ""
+        if not raw_code:
+            continue
+        wh_code, wh_label = _parse_bracket_warehouse(d.get("仓库"))
+        key = (wh_code, wh_label, raw_code)
+
+        g = groups.get(key)
+        if g is None:
+            g = {
+                "raw_code": raw_code,
+                "wh_code": wh_code,
+                "wh_label": wh_label,
+                "name_cn": _to_str(d.get("产品名称")),
+                "qty": 0.0,
+                "buckets": [],
+                "inbounds": [],
+                "inbound_at": None,
+                "rows": [],
+                "first": {k: _to_str(v) for k, v in d.items() if k is not None},
+            }
+            groups[key] = g
+
+        g["qty"] += _to_float(d.get("可用数量")) or 0
+        g["rows"].append({k: _to_str(v) for k, v in d.items() if k is not None})
+
+        bucket = _to_str(d.get("库龄分段"))
+        if bucket and bucket not in g["buckets"]:
+            g["buckets"].append(bucket)
+        inbound = _to_str(d.get("入库单单号"))
+        if inbound and inbound not in g["inbounds"]:
+            g["inbounds"].append(inbound)
+
+        dt = _to_datetime(d.get("上架时间"))
+        if dt and (g["inbound_at"] is None or dt < g["inbound_at"]):
+            g["inbound_at"] = dt
+
+    return list(groups.values())
+
 
 def read_amazon_inventory() -> List[Dict[str, Any]]:
     """读取亚马逊各仓库文件"""
@@ -671,7 +859,51 @@ def read_amazon_inventory() -> List[Dict[str, Any]]:
         platform = "亚马逊"
 
         # 判断文件类型（顺序重要：具体格式优先，避免被通用条件抢先命中）
-        if "客户" in first and "国家(仓库)" in first:
+        if "库龄分段" in first and "产品代码" in first:
+            # 中邮英国（新版报表，2026-12 起）
+            # 表头：库龄分段 / 产品代码 / 产品名称 / 品类 / 仓库 / 入库单单号 / 可用数量 / 库龄 / 上架时间 / 更新时间
+            # 特点：同一 SKU 会被反复上架，产生几十行快照（同一个库龄段、同一入库单，
+            #       可用数量相同，只有上架时间差几分钟）。
+            # 处理：按 (仓库 + 产品代码) **合并成一行**，可用数量全部相加（= 该 SKU 真实总库存），
+            #       原始行完整保留在 raw_data.rows 里供详情查看，不丢明细。
+            grouped = _group_speedy_like_by_sku(parsed)
+            for g in grouped:
+                raw_code = g["raw_code"]
+                sku_val = _strip_store_prefix(raw_code)
+                result.append({
+                    "warehouse": {
+                        "name": f"亚马逊-{wh_type}-{g['wh_label'] or g['wh_code']}",
+                        "code": g["wh_label"] or g["wh_code"],
+                        "type": "overseas",
+                        "platform": platform,
+                        "country": None,
+                        "warehouse_type": wh_type,
+                    },
+                    "sku": sku_val,
+                    "name_cn": g["name_cn"],
+                    "name_en": None,
+                    "spec": None,
+                    "barcode": raw_code,
+                    "product_code": raw_code,
+                    "stock_qty": g["qty"],
+                    "available_qty": g["qty"],
+                    "frozen_qty": 0,
+                    "outbound_qty": 0,
+                    "inbound_qty": 0,
+                    # 合并后取最早上架时间，代表该 SKU 最早压仓的时间
+                    "inbound_at": g["inbound_at"],
+                    "raw_data": {
+                        # rows 保留全部快照明细行，首行即业务字段
+                        "rows": g["rows"],
+                        "合计行数": len(g["rows"]),
+                        "库龄分段": g["buckets"],
+                        "入库单列表": g["inbounds"],
+                        "产品代码": raw_code,
+                        **g["first"],
+                    },
+                })
+
+        elif "客户" in first and "国家(仓库)" in first:
             # 字米美国 — Sheet: 一件代发库存
             # 该表为纵向展开结构：同一 SKU 因多个「入库ID/入库时间」占多行，
             # 前面的业务字段只在首行有值，续行仅填入库批次信息。
@@ -797,6 +1029,149 @@ def read_amazon_inventory() -> List[Dict[str, Any]]:
     return result
 
 
+# ========== 海外仓 — 欧洲速派捷 ==========
+
+# 速派捷仓库串形如 "DE06[德国吉森仓]"，拆成 仓库代码 + 仓库中文名
+_SPEEDY_WH_RE = re.compile(r"^(?P<code>[^\[\]]+?)\s*\[(?P<label>[^\[\]]*)\]\s*$")
+
+
+def _parse_speedy_warehouse(raw) -> tuple:
+    """'DE06[德国吉森仓]' → ('DE06', '德国吉森仓')；无方括号时整串当代码"""
+    s = _to_str(raw) or ""
+    m = _SPEEDY_WH_RE.match(s)
+    if m:
+        return m.group("code").strip(), (m.group("label").strip() or None)
+    return s, None
+
+
+def read_europe_speedy_inventory() -> List[Dict[str, Any]]:
+    """
+    读取「海外仓/欧洲速派捷」下的文件（.xls / .xlsx）。
+
+    表头格式（与亚马逊标准格式不同）：
+      产品sku / 产品名称 / 仓库 / 可售 / 冻结 / 合计可售 / 待出货 / 状态
+      / 库存类型 / 库龄 / 入库单号 / 参考号 / 上架时间(时区) / 上架时间(系统) ...
+
+    一处特殊结构：同一 SKU + 同一入库单号会因**上架时间**不同占多行
+    （每个上架批次一行）。这些行如果各自入库，业务键含「入库ID」就会每批一条，
+    库存会被拆成碎片；所以按 (sku, 仓库, 入库单号) 合并成一行，
+    数量相加，入库时间取「该批在架行里最早的上架时间」，原始行全部保留在 raw_data.rows。
+    """
+    base = os.path.join(ERP_DATA_SOURCE, "海外仓", "欧洲速派捷")
+    result = []
+    if not os.path.isdir(base):
+        return result
+
+    for fname in sorted(os.listdir(base)):
+        if not fname.endswith((".xlsx", ".xls")) or fname.startswith("~$"):
+            continue
+        file_path = os.path.join(base, fname)
+        wh_type = os.path.splitext(fname)[0]          # 派速捷德国
+        logger.info("读取欧洲速派捷: %s", fname)
+
+        rows = _read_excel(file_path)
+        parsed = _parse_rows(rows)
+
+        buckets: Dict[tuple, Dict[str, Any]] = {}
+        for d in parsed:
+            sku = _to_str(d.get("产品sku") or d.get("产品SKU") or d.get("sku") or d.get("SKU"))
+            if not sku:
+                continue
+            wh_code, wh_label = _parse_speedy_warehouse(d.get("仓库"))
+            inbound_no = _to_str(d.get("入库单号"))
+            key = (sku, wh_code, inbound_no)
+            shelf_time = d.get("上架时间(系统)") or d.get("上架时间(时区)")
+
+            b = buckets.get(key)
+            if b is None:
+                b = {
+                    "sku": sku,
+                    "wh_code": wh_code,
+                    "wh_label": wh_label,
+                    "name_cn": _to_str(d.get("产品名称")),
+                    "inventory_type": _to_str(d.get("库存类型")),
+                    "status": _to_str(d.get("状态")),
+                    "reference_no": _to_str(d.get("参考号")),
+                    "stock_qty": 0.0,
+                    "frozen_qty": 0.0,
+                    "outbound_qty": 0.0,
+                    "inbound_at": None,
+                    "age_min": None,     # 组内最小库龄（天）
+                    "age_max": None,     # 组内最大库龄（天）
+                    "age_values": [],    # 组内出现过的库龄（去重、升序；用于多批次各不相同的场景）
+                    "rows": [],
+                }
+                buckets[key] = b
+
+            avail = _to_float(d.get("可售")) or 0
+            b["stock_qty"] += avail
+            b["available_qty"] = b["stock_qty"]
+            b["frozen_qty"] += _to_float(d.get("冻结")) or 0
+            b["outbound_qty"] += _to_float(d.get("待出货")) or 0
+            dt = _to_datetime(shelf_time)
+            if dt and (b["inbound_at"] is None or dt < b["inbound_at"]):
+                b["inbound_at"] = dt
+            age = _to_float(d.get("库龄"))
+            if age is not None:
+                if b["age_min"] is None or age < b["age_min"]:
+                    b["age_min"] = age
+                if b["age_max"] is None or age > b["age_max"]:
+                    b["age_max"] = age
+                if age not in b["age_values"]:
+                    b["age_values"].append(age)
+            b["rows"].append({k: _to_str(v) for k, v in d.items()})
+
+        for b in buckets.values():
+            wh_name = f"欧洲速派捷-{wh_type}-{b['wh_code']}" if b["wh_code"] else f"欧洲速派捷-{wh_type}"
+            # 库龄（天）：源表按上架批次给值，一组内多个批次可能不同。
+            # 顶层「库龄」取组内最小值（该 SKU 最新一批货的库龄，最保守的可用口径），
+            # 完整分布留在「库龄列表」，需要看最老批次用「最大库龄」。
+            age_values = sorted(b["age_values"])
+            age_main = age_values[0] if age_values else None
+            age_max = age_values[-1] if age_values else None
+            result.append({
+                "warehouse": {
+                    "name": wh_name,
+                    "code": b["wh_code"],
+                    "type": "overseas",
+                    "platform": "欧洲速派捷",
+                    "country": None,
+                    # warehouse_type=文件名，子权限/分仓筛选都按它匹配
+                    "warehouse_type": wh_type,
+                },
+                "sku": b["sku"],
+                "name_cn": b["name_cn"],
+                "name_en": None,
+                "spec": None,
+                "barcode": None,
+                "product_code": None,
+                "stock_qty": b["stock_qty"],
+                "available_qty": b["stock_qty"],
+                "frozen_qty": b["frozen_qty"],
+                "outbound_qty": b["outbound_qty"],
+                "inbound_qty": 0,
+                # 入库单号承担「批次」角色 → 显式放进业务键，不同入库单号仍是不同行
+                "inbound_ids": [b["reference_no"]] if b["reference_no"] else None,
+                "inbound_at": b["inbound_at"],
+                "raw_data": {
+                    "rows": b["rows"],
+                    "仓库中文名": b["wh_label"],
+                    "状态": b["status"],
+                    "库存类型": b["inventory_type"],
+                    # 库龄：与 eBay 同名列同语义，便于前端/导出统一取 raw_data["库龄"]
+                    "库龄": _fmt_num(age_main),
+                    "库龄列表": _fmt_num_list(age_values),
+                    "最大库龄": _fmt_num(age_max),
+                    "参考号": b["reference_no"],
+                    "批次行数": len(b["rows"]),
+                    "文件": fname,
+                },
+            })
+
+    logger.info("欧洲速派捷读取完成: %d 条", len(result))
+    return result
+
+
 # ========== 一键读取全部 ==========
 
 def read_all_inventory() -> Dict[str, List[Dict[str, Any]]]:
@@ -815,7 +1190,8 @@ def read_all_inventory() -> Dict[str, List[Dict[str, Any]]]:
 
     # 海外仓 — 各平台
     for reader_fn in [read_ebay_inventory, read_shopee_inventory,
-                      read_tiktok_inventory, read_amazon_inventory]:
+                      read_tiktok_inventory, read_amazon_inventory,
+                      read_europe_speedy_inventory]:
         try:
             overseas.extend(reader_fn())
         except Exception as e:

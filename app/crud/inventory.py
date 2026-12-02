@@ -4,7 +4,7 @@
 import json
 from sqlalchemy.orm import Session, joinedload
 from sqlalchemy import func
-from typing import List, Optional, Tuple, Dict
+from typing import List, Optional, Tuple, Dict, Callable
 from datetime import datetime
 
 from app.models.inventory import Warehouse, Goods, SkuMapping, Inventory
@@ -42,6 +42,21 @@ OVERSEAS_EXPORT_COLUMNS: List[Tuple[str, str]] = [
     # 入库时间：目前字米美国 / 字米前置转运仓美国 / Shopee 印尼 有值，其余来源为空
     ("inbound_at", "入库时间"),
     ("imported_at", "导入时间"),
+]
+
+# eBay 专属列：源表（2026-12 起的新版表头）自带这两个字段，其他平台没有。
+# 仅在导出 platform=eBay 时追加到 OVERSEAS_EXPORT_COLUMNS 之后，与页面表格一致。
+EBAY_EXTRA_EXPORT_COLUMNS: List[Tuple[str, str]] = [
+    ("age_bucket", "库龄"),
+    ("age_max", "库龄段内最大库龄"),
+]
+
+# 欧洲速派捷专属列：源表有「库龄」（天）。
+# 合并成一条库存后，主列取「最大库龄」（最老那批，与页面表格同一口径），
+# 另附「库龄分布」保留各批次原值。其他平台没有这组字段。
+EUROPE_SPEEDY_EXTRA_EXPORT_COLUMNS: List[Tuple[str, str]] = [
+    ("age_days", "库龄（天）"),
+    ("age_days_list", "库龄分布"),
 ]
 
 
@@ -436,6 +451,7 @@ def inventory_business_key(item: dict) -> tuple:
       - 库存类型   Shopee 泰国仓库按「良品 / 非良品」拆行
       - 入库ID     字米美国按入库批次拆行
       - 中文品名   Shopee 泰国仓同一 SKU 下存在多个品名（源数据问题）
+      - 库龄段     eBay 按库龄段拆行（同一仓库同一编码多段，数量各不相同）
     """
     wh = item.get("warehouse") or {}
     raw = item.get("raw_data") or {}
@@ -443,52 +459,54 @@ def inventory_business_key(item: dict) -> tuple:
     first = rows[0] if rows and isinstance(rows[0], dict) else raw
     if not isinstance(first, dict):
         first = {}
+    # 「库存类型」槽位：库里已有的历史数据从 raw_data 取（前端落库时存成 _库存类型），
+    # 读取器给了 stock_batch 则优先用它，两边口径一致才能命中同一行
+    inv_type = item.get("stock_batch") or first.get("库存类型") or first.get("_库存类型")
+    # 入库ID 槽位：显式字段优先，再回退到入库ID列表
+    inbound = (_norm_key_part(first.get("入库ID"))
+               or _norm_key_part(raw.get("入库ID列表"))
+               or _norm_key_part(raw.get("入库ID")))
     return (
         _norm_key_part(wh.get("name")),
         _norm_key_part(item.get("sku")),
         _norm_key_part(item.get("spec")),
         _norm_key_part(first.get("计划跟踪号")),
         _norm_key_part(first.get("货架")),
-        _norm_key_part(first.get("库存类型")),
-        _norm_key_part(first.get("入库ID")) or _norm_key_part(raw.get("入库ID列表")),
+        _norm_key_part(inv_type),
+        inbound,
         _norm_key_part(first.get("中文品名")),
     )
 
 
 def _existing_inventory_key(inv: Inventory) -> tuple:
-    """把库里的库存行还原成同口径业务键（用于与 Excel 行比对）"""
-    first = {}
-    rows = []
-    if inv.raw_data:
-        try:
-            raw = json.loads(inv.raw_data)
-        except (ValueError, TypeError):
-            raw = {}
-        if isinstance(raw, dict):
-            rows = raw.get("rows") or []
-            first = rows[0] if rows and isinstance(rows[0], dict) else raw
-            if not isinstance(first, dict):
-                first = {}
-            inbound_ids = raw.get("入库ID列表")
-        else:
-            inbound_ids = None
-    else:
-        inbound_ids = None
-    wh_name = inv.warehouse.name if inv.warehouse else ""
-    return (
-        _norm_key_part(wh_name),
-        _norm_key_part(inv.sku),
-        _norm_key_part(inv.spec),
-        _norm_key_part(first.get("计划跟踪号")),
-        _norm_key_part(first.get("货架")),
-        _norm_key_part(first.get("库存类型")),
-        _norm_key_part(first.get("入库ID")) or _norm_key_part(inbound_ids),
-        _norm_key_part(first.get("中文品名")),
-    )
+    """
+    把库里的库存行还原成同口径业务键（用于与 Excel 行比对）。
+
+    直接复用 inventory_business_key，保证「读库」和「读 Excel」用完全同一套规则 ——
+    两个函数各写一遍曾经踩过坑（一边加了新维度另一边没跟着改，
+    导致库里已存在的行永远匹配不上，重复导入变成整批新增）。
+    """
+    try:
+        raw = json.loads(inv.raw_data) if inv.raw_data else {}
+    except (ValueError, TypeError):
+        raw = {}
+    if not isinstance(raw, dict):
+        raw = {}
+    return inventory_business_key({
+        "warehouse": {"name": inv.warehouse.name if inv.warehouse else ""},
+        "sku": inv.sku,
+        "spec": inv.spec,
+        "raw_data": raw,
+        "stock_batch": raw.get("库存类型"),
+    })
 
 
 def batch_import(db: Session, data: Dict[str, list],
                  scope_wh_types: Optional[List[str]] = None,
+                 deactivate_scope_platforms: Optional[List[str]] = None,
+                 deactivate_scope_wh_type_names: Optional[List[str]] = None,
+                 keep_missing: bool = False,
+                 regroup_by: Optional[Callable[[dict], tuple]] = None,
                  commit: bool = True) -> Dict[str, int]:
     """
     批量导入库存数据（upsert：命中则更新，未命中则新增，不再整表删除）。
@@ -503,6 +521,22 @@ def batch_import(db: Session, data: Dict[str, list],
     scope_wh_types: 只比对哪些仓库类型来判定「下架」。
         全量导入传 None（所有仓库都参与）；只导国内仓时传 ["domestic"]，
         否则未参与的海外仓会被误判为「本次消失」而整体下架。
+    deactivate_scope_platforms: 进一步把「下架比对」限定到这些平台。
+        只导某个平台（如 Shopee / 欧洲速派捷）时传它，
+        否则同仓库类型下其它平台的现有行会被误标下架。
+    deactivate_scope_wh_type_names: 再进一步限定到 warehouse_type（数据来源文件名）。
+        只导亚马逊的某一个仓（如 中邮英国）时传 ["中邮英国"]，
+        否则同平台下其它仓（中邮德国/字米美国…）会被误标下架。
+    keep_missing: True 时本次 Excel 里没出现的现有行**保持原样**（不下架、不改数量）。
+        适用于源表本身是「有统计的商品才列出」的快照（如 eBay 只列近期有动销的 SKU），
+        缺失不代表清仓，不能据此下架。
+    regroup_by: 归组匹配函数 item -> 分组键。给了它就不再按业务键精确匹配，而是
+        让**同一组内的新旧行按顺序逐条配对**：旧行按 id 升序、新行按源表顺序，
+        实际配对时按库存数量从大到小（大行配大行，尽量让历史备注/责任人落在主业那一行）。
+        用途：源表换了表头 → 业务键多出的维度（如 eBay 新增的库龄段）在旧数据里根本
+        不存在，精确匹配必然全部落空、被当成新行，导致库存翻倍。
+        归组后旧的「一行一 SKU」会被原地改写成新的明细行，id / 备注 / 责任人全部保留；
+        组内多出来的新行才插入，剩下的旧行按 keep_missing 决定是否下架。
     commit: 是否在本函数内提交（默认 True）。传 False 时只 flush，
         交给调用方控制事务边界（如验证脚本可整体回滚）。
     每个 item 格式:
@@ -532,9 +566,42 @@ def batch_import(db: Session, data: Dict[str, list],
         existing_q = existing_q.join(Warehouse, Warehouse.id == Inventory.warehouse_id).filter(
             Warehouse.type.in_(scope_wh_types)
         )
+    if deactivate_scope_platforms:
+        if not scope_wh_types:
+            existing_q = existing_q.join(Warehouse, Warehouse.id == Inventory.warehouse_id)
+        existing_q = existing_q.filter(Warehouse.platform.in_(deactivate_scope_platforms))
+    if deactivate_scope_wh_type_names:
+        if not scope_wh_types and not deactivate_scope_platforms:
+            existing_q = existing_q.join(Warehouse, Warehouse.id == Inventory.warehouse_id)
+        existing_q = existing_q.filter(Warehouse.warehouse_type.in_(deactivate_scope_wh_type_names))
     existing_by_key: Dict[tuple, Inventory] = {}
-    for inv in existing_q.all():
+    existing_all = existing_q.all()
+    for inv in existing_all:
         existing_by_key.setdefault(_existing_inventory_key(inv), inv)
+
+    # 归组模式的配对池：组键 -> 按 id 升序的现有行队列
+    regroup_pool: Dict[tuple, list] = {}
+    if regroup_by:
+        def _gkey(inv: Inventory) -> tuple:
+            return regroup_by({
+                "warehouse": {"name": inv.warehouse.name if inv.warehouse else ""},
+                "sku": inv.sku,
+            })
+        # 只拿在架行参与配对；已下架的历史行不抢位置。
+        # 旧行也按数量降序，与新行同口径配对（大配大）
+        for inv in sorted([r for r in existing_all if r.is_active],
+                          key=lambda r: (-(r.stock_qty or 0), r.id)):
+            regroup_pool.setdefault(_gkey(inv), []).append(inv)
+
+    def regroup_key(item: dict, wh_name: str) -> tuple:
+        # 与 _gkey 同口径：用 item 的仓库名和 sku 构造
+        return regroup_by({"warehouse": {"name": wh_name}, "sku": item.get("sku", "")})
+
+    # 归组模式下的配对顺序：按库存数量从大到小。
+    # 旧数据是一 SKU 一行（数量=该 SKU 全部库存），新数据按库龄段拆细，
+    # 让旧的大行优先配给新表里最大的那段，备注/责任人才会落在真正的主批次上。
+    def _sort_items(seq: list) -> list:
+        return sorted(seq, key=lambda it: -(it.get("stock_qty") or 0))
 
     goods_counter = db.query(Goods).count()
 
@@ -544,6 +611,9 @@ def batch_import(db: Session, data: Dict[str, list],
 
     for wh_type in ["domestic", "overseas"]:
         items = data.get(wh_type, [])
+        if regroup_by:
+            # 大行优先配对（见 _sort_items 说明）；seen_keys 去重仍在下面按原逻辑做
+            items = _sort_items(items)
         for item in items:
             wh_info = item.get("warehouse", {})
             wh_name = wh_info.get("name", "")
@@ -632,7 +702,15 @@ def batch_import(db: Session, data: Dict[str, list],
                 continue
             seen_keys.add(bkey)
 
-            hit = existing_by_key.get(bkey)
+            hit = None
+            if regroup_by:
+                # 归组重对：同一组（仓库+SKU）内按顺序逐条配对，见下方说明
+                bucket = regroup_pool.get(regroup_key(item, wh_name))
+                if bucket:
+                    hit = bucket.pop(0)
+            else:
+                hit = existing_by_key.get(bkey)
+
             if hit is not None:
                 # 只更新可变字段；remark / owner 不在 dict 里 → 永不被覆盖
                 updates.append({**mutable, "id": hit.id})
@@ -645,10 +723,16 @@ def batch_import(db: Session, data: Dict[str, list],
 
     # 本次 Excel 未出现的现有行 → 标记下架（数据保留，可查）
     deactivated = 0
-    for bkey, inv in existing_by_key.items():
-        if bkey not in seen_keys and inv.is_active:
-            inv.is_active = False
-            deactivated += 1
+    if regroup_by:
+        # 归组模式下：组内配对剩下的旧行 = 源表里该 SKU 的明细行变少（如库龄段合并）
+        rest = [inv for bucket in regroup_pool.values() for inv in bucket]
+    else:
+        rest = [inv for bkey, inv in existing_by_key.items() if bkey not in seen_keys]
+    if not keep_missing:
+        for inv in rest:
+            if inv.is_active:
+                inv.is_active = False
+                deactivated += 1
 
     if inserts:
         db.bulk_insert_mappings(Inventory, inserts)
