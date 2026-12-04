@@ -4,7 +4,7 @@ Excel 读取服务 — 读取 ERP 数据源目录下的所有库存 Excel 文件
 数据源路径: C:\\Users\\Administrator\\Desktop\\ERP数据源
   ├── 国内仓/
   │   ├── 即时库存澳霖汇总/即时库存澳霖汇总.xlsx   (澳霖国内仓)
-  │   └── 金蝶/金蝶.xlsx                          (金蝶国内仓)
+  │   └── 澳霖金蝶云库存/澳霖金蝶云.xlsx           (金蝶云国内仓，原「金蝶」目录)
   └── 海外仓/
       ├── Shopee/  (印尼.xls/泰国.xlsx/菲律宾.xlsx/马来.xlsx)
       ├── Tiktok/  (泰国库存.xlsx/马来库存.xlsx)
@@ -140,6 +140,17 @@ def _read_excel(file_path: str) -> List[tuple]:
         ws = wb[wb.sheetnames[0]]
         rows = list(ws.iter_rows(values_only=True))
         wb.close()
+        # read_only 模式按工作表的 <dimension> 标签流式读，某些导出工具（WPS / 自研导出）
+        # 会把这个标签写成 "A1:A1"，结果只能读到表头一行。
+        # 出现这种残缺时退回普通模式重读一次（慢一点，但能拿到真实数据）。
+        if len(rows) <= 1:
+            wb2 = openpyxl.load_workbook(file_path, data_only=True)
+            ws2 = wb2[wb2.sheetnames[0]]
+            rows = list(ws2.iter_rows(values_only=True))
+            wb2.close()
+            if len(rows) > 1:
+                logger.warning("%s 的 dimension 标签不准确（read_only 只读到 %d 行），已回退普通模式读取",
+                               os.path.basename(file_path), 1)
         return rows
 
 
@@ -360,16 +371,52 @@ def _pick_from_detail(bucket: dict) -> dict:
 
 # ========== 国内仓 ==========
 
+# 子文件夹名 → platform。子文件夹是给运营用的目录名（如「澳霖金蝶云库存」），
+# 平台编码要稳定，不能随目录改名而漂移（一改就得动历史数据 + 已授权角色），
+# 所以这里做一次显式映射；不在表里的子文件夹仍按目录名当平台。
+DOMESTIC_DIR_PLATFORM = {
+    "即时库存澳霖汇总": "澳霖",
+    "澳霖金蝶云库存": "澳霖金蝶云",
+    "捷顺金蝶云库存": "捷顺金蝶云",
+}
+
+# 平台 → 仓库名前缀。仓库名沿用「平台-仓名」，改名后旧仓库名对不上会导致整批新增，
+# 所以平台改名时前缀可以保持历史值（历史行原地更新）。
+# 捷顺：数据虽也来自金蝶云，但和历史「金蝶」是两家公司的账（库存组织不同），
+# 不能合并，仓库名前缀单独用「捷顺」。
+DOMESTIC_PLATFORM_WH_PREFIX: Dict[str, str] = {
+    "澳霖金蝶云": "金蝶",
+}
+
+
+def _skip_domestic_row(d: dict) -> bool:
+    """
+    国内仓通用行过滤：丢掉「合计/小计」汇总行和完全空行。
+
+    金蝶云导出的最后一行常是「合计」，若入库会变成一个假 SKU（合计 58,477 件）。
+    """
+    material_code = _to_str(d.get("物料编码"))
+    if material_code and ("合计" in material_code or "小计" in material_code):
+        return True
+    if not material_code and not d.get("物料名称"):
+        return True
+    return False
+
+
 def read_domestic_inventory() -> List[Dict[str, Any]]:
     """
     读取国内仓目录下所有子文件夹的 Excel 文件。
-    每个子文件夹名作为 platform（如 "即时库存澳霖汇总" / "金蝶"），
+    每个子文件夹名映射为 platform（见 DOMESTIC_DIR_PLATFORM），
     文件名（不含扩展名）作为 warehouse_type。
 
-    支持两种表头格式：
-    - 澳霖格式: 物料编码 | 物料名称 | 规格型号 | 计划跟踪号 | 仓库名称 | 库存主单位 | 库存量(主单位)
-    - 金蝶格式: 物料编码 | 物料名称 | 规格型号 | 计划跟踪号 | 仓库名称 | 批号 | 库存主单位 |
-                库存量(主单位) | 可用量(主单位) | 库存状态 | ... | 条码 | CDC
+    支持的金蝶云导出格式（2026-12 起）：
+      - 完整版: 物料编码 | 物料名称 | 规格型号 | 计划跟踪号 | 仓库名称 | 批号 |
+                库存主单位 | 库存量(主单位) | 可用量(主单位) | 库存状态 | ... | 条码 | CDC
+      - 精简版: 物料编码 | 物料名称 | 规格型号 | [计划跟踪号] | 仓库名称 | 批号 |
+                库存主单位 | 库存量(主单位) | 库存组织 | 条码 | CDC
+        以「库存量(主单位)」为判断锚点：精简版没有「可用量」，可用量按库存量取值。
+        仓库名不是「仓库」列时会有「库存组织」区分账套（捷顺 / 澳霖）。
+      旧版还有澳霖「即时库存汇总」格式（无批号、无库存组织），一并兼容。
 
     返回与海外仓完全一致的 inventory 行格式。
     """
@@ -380,7 +427,8 @@ def read_domestic_inventory() -> List[Dict[str, Any]]:
         sub_path = os.path.join(base, sub_dir)
         if not os.path.isdir(sub_path):
             continue
-        platform = sub_dir  # 子文件夹名作为 platform
+        platform = DOMESTIC_DIR_PLATFORM.get(sub_dir, sub_dir)  # 子文件夹名映射为平台编码
+        wh_prefix = DOMESTIC_PLATFORM_WH_PREFIX.get(platform, platform)
 
         for fname in os.listdir(sub_path):
             if not fname.endswith((".xlsx", ".xls")):
@@ -397,74 +445,43 @@ def read_domestic_inventory() -> List[Dict[str, Any]]:
                 continue
 
             first = parsed[0]
+            # 判断锚点：只要是金蝶云导出就一定有「库存量(主单位)」
+            is_kingdee = "库存量(主单位)" in first
+            has_available = "可用量(主单位)" in first
 
-            if "可用量(主单位)" in first:
-                # 金蝶格式 — 含可用量、条码等额外字段
-                for d in parsed:
-                    material_code = _to_str(d.get("物料编码"))
-                    # 跳过合计行
-                    if material_code and "合计" in material_code:
-                        continue
-                    # 跳过空行
-                    if not material_code and not d.get("物料名称"):
-                        continue
+            for d in parsed:
+                if _skip_domestic_row(d):
+                    continue
 
-                    warehouse_name = _to_str(d.get("仓库名称")) or "国内仓"
-                    barcode = _to_str(d.get("条码"))
-                    result.append({
-                        "warehouse": {
-                            "name": f"金蝶-{warehouse_name}",
-                            "code": warehouse_name,
-                            "type": "domestic",
-                            "platform": "金蝶",
-                            "country": "中国",
-                            "warehouse_type": wh_type,
-                        },
-                        "sku": material_code,
-                        "name_cn": _to_str(d.get("物料名称")),
-                        "name_en": None,
-                        "spec": _to_str(d.get("规格型号")),
-                        "barcode": barcode,
-                        "product_code": None,
-                        "stock_qty": _to_float(d.get("库存量(主单位)")) or 0,
-                        "available_qty": _to_float(d.get("可用量(主单位)")) or 0,
-                        "frozen_qty": 0,
-                        "outbound_qty": 0,
-                        "inbound_qty": 0,
-                        "raw_data": {k: _to_str(v) for k, v in d.items()},
-                    })
-            else:
-                # 澳霖格式 — 基础字段
-                for d in parsed:
-                    material_code = _to_str(d.get("物料编码"))
-                    if material_code and "合计" in material_code:
-                        continue
-                    if not material_code and not d.get("物料名称"):
-                        continue
-
-                    warehouse_name = _to_str(d.get("仓库名称")) or "国内仓"
-                    result.append({
-                        "warehouse": {
-                            "name": f"澳霖-{warehouse_name}",
-                            "code": warehouse_name,
-                            "type": "domestic",
-                            "platform": "澳霖",
-                            "country": "中国",
-                            "warehouse_type": wh_type,
-                        },
-                        "sku": material_code,
-                        "name_cn": _to_str(d.get("物料名称")),
-                        "name_en": None,
-                        "spec": _to_str(d.get("规格型号")),
-                        "barcode": None,
-                        "product_code": None,
-                        "stock_qty": _to_float(d.get("库存量(主单位)")) or 0,
-                        "available_qty": _to_float(d.get("库存量(主单位)")) or 0,
-                        "frozen_qty": 0,
-                        "outbound_qty": 0,
-                        "inbound_qty": 0,
-                        "raw_data": {k: _to_str(v) for k, v in d.items()},
-                    })
+                warehouse_name = _to_str(d.get("仓库名称")) or "国内仓"
+                qty = _to_float(d.get("库存量(主单位)")) or 0
+                avail = (_to_float(d.get("可用量(主单位)")) or 0) if has_available else qty
+                result.append({
+                    "warehouse": {
+                        "name": f"{wh_prefix}-{warehouse_name}",
+                        "code": warehouse_name,
+                        "type": "domestic",
+                        "platform": platform,
+                        "country": "中国",
+                        "warehouse_type": wh_type,
+                    },
+                    "sku": _to_str(d.get("物料编码")),
+                    "name_cn": _to_str(d.get("物料名称")),
+                    "name_en": None,
+                    "spec": _to_str(d.get("规格型号")),
+                    # 条码：金蝶云导出有该列（澳霖物料往往是后面补录的，可能为空）
+                    "barcode": _to_str(d.get("条码")),
+                    "product_code": None,
+                    "stock_qty": qty,
+                    "available_qty": avail,
+                    "frozen_qty": 0,
+                    "outbound_qty": 0,
+                    "inbound_qty": 0,
+                    "raw_data": {k: _to_str(v) for k, v in d.items()},
+                })
+            if not is_kingdee:
+                logger.warning("国内仓/%s 表头未匹配金蝶云格式（缺「库存量(主单位)」），仍按通用字段读取",
+                               fname)
 
     logger.info("国内仓读取完成: %d 条", len(result))
     return result
@@ -663,6 +680,34 @@ def read_shopee_inventory() -> List[Dict[str, Any]]:
 
 # ========== 海外仓 — Tiktok ==========
 
+# 规范的「商家内部SKU / Barcode」形态：纯 ASCII、无空白，形如 GLGBP-245814 / YC1511-G80
+_TT_CODE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-]*$")
+
+
+def _normalize_tiktok_sku(raw_sku: str, pid: str) -> str:
+    """
+    Tiktok 报表里的「商家内部SKU」是运营手填字段，经常被当成备注框用：
+      GLGBP-245814请问请问企鹅 / YC1511-Q64asd asd as d / P20-2123213213213
+    这类值既不能当 SKU 用（对不上货、对不上责任人映射），还会在页面上显得像脏数据。
+
+    规则（保守，只动明显填错的）：
+      1. SKU 本身规范（无中文、无空格）→ 原样返回；
+      2. SKU 以主商品ID 开头、后面挂着中文/空格/乱敲 → 取主商品ID；
+      3. SKU 不规范但与主商品ID 无关（如 YC1511-G80）→ 原样保留，
+         这是运营的另一套货号习惯，不能擅自改成 GLGBP 号，否则和仓库实际贴着
+         的条码 / 后续来源对不上。
+    原始值始终保留在 raw_data.商家内部SKU 里，不丢信息。
+    """
+    sku = (raw_sku or "").strip()
+    if not sku:
+        return pid or ""
+    if _TT_CODE_RE.match(sku):
+        return sku
+    if pid and sku.startswith(pid):
+        return pid
+    return sku
+
+
 def read_tiktok_inventory() -> List[Dict[str, Any]]:
     """
     读取 Tiktok 泰国/马来库存文件（兼容新旧两版表头）。
@@ -713,6 +758,10 @@ def read_tiktok_inventory() -> List[Dict[str, Any]]:
             else:
                 stock = _to_float(d.get("总库存/可用库存") or d.get("可用库存")) or 0
                 raw = {k: _to_str(v) for k, v in d.items()}
+            # 商家内部SKU 常被填成「主商品ID + 随手敲的字」，这里规整成可用 SKU；
+            # 原始值仍在 raw_data.商家内部SKU 里
+            raw_sku = _to_str(d.get("商家内部SKU"))
+            pid = _to_str(d.get("主商品ID")) or ""
             result.append({
                 "warehouse": {
                     "name": f"Tiktok-{country}-{wh_code}",
@@ -722,7 +771,7 @@ def read_tiktok_inventory() -> List[Dict[str, Any]]:
                     "country": country,
                     "warehouse_type": wh_type,
                 },
-                "sku": _to_str(d.get("商家内部SKU")),
+                "sku": _normalize_tiktok_sku(raw_sku, pid),
                 "name_cn": _to_str(d.get("主商品名称")),
                 "name_en": None,
                 "spec": _to_str(d.get("主商品规格")),
@@ -737,12 +786,8 @@ def read_tiktok_inventory() -> List[Dict[str, Any]]:
             })
 
     logger.info("Tiktok 读取完成: %d 条", len(result))
-
-    logger.info("Tiktok 读取完成: %d 条", len(result))
     return result
 
-
-# ========== 海外仓 — 亚马逊 ==========
 
 # ========== 海外仓 — 亚马逊 ==========
 

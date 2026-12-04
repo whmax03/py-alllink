@@ -8,6 +8,7 @@ from typing import List, Optional
 from app.models.rbac import Role, Permission, UserRole, role_permissions
 from app.models.user import User
 from app.schemas.rbac import RoleCreate, PermissionCreate
+from app.core.permissions_catalog import platform_code_variants
 
 
 # ========== 权限 CRUD ==========
@@ -277,13 +278,18 @@ def get_visible_platforms(db: Session, user_id: int) -> Optional[List[str]]:
     - 非 admin → 从其权限码提取 platform:xxx → [xxx, ...]
       - 无任何 platform 权限 → 空列表 []（看不到任何库存数据）
     - 过滤在库存查询层强制生效，前端传参只能缩小、不能扩大范围
+
+    平台改名后（金蝶 → 澳霖金蝶云），老角色手里的 platform:金蝶 需要归一成新编码；
+    同时把历史编码也一起放进白名单，保证库里残留的 platform=金蝶 仓库行不丢数据。
     """
     role_codes, perm_codes = get_user_permissions(db, user_id)
     if "admin" in role_codes:
         return None
-    platforms = [
-        code.split(":", 1)[1]
-        for code in perm_codes
-        if code.startswith("platform:") and len(code.split(":", 1)) == 2
-    ]
+    platforms: List[str] = []
+    for code in perm_codes:
+        if code.startswith("platform:") and len(code.split(":", 1)) == 2:
+            for variant in platform_code_variants(code.split(":", 1)[1]):
+                if variant not in platforms:
+                    platforms.append(variant)
     return platforms
+

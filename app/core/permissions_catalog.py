@@ -21,8 +21,8 @@ from typing import Dict, List, Optional, Tuple
 
 # 平台编码展示名（Shopee 已合并 Lazada，故改名为 Shopee & Lazada）
 PLATFORM_LABELS: Dict[str, str] = {
-    "金蝶": "金蝶平台",
-    "澳霖": "澳霖平台",
+    "澳霖金蝶云": "澳霖金蝶云平台",
+    "捷顺金蝶云": "捷顺金蝶云平台",
     "亚马逊": "亚马逊平台",
     "欧洲速派捷": "欧洲速派捷平台",
     "eBay": "eBay平台",
@@ -30,12 +30,26 @@ PLATFORM_LABELS: Dict[str, str] = {
     "Tiktok": "Tiktok平台",
 }
 
-# Shopee 已并入 Lazada：库里历史数据 platform 仍写 Shopee，权限码保持 platform:Shopee 不变，
-# 只换展示名。这样已配置的角色不用重新授权，接口过滤逻辑也不用改。
-PLATFORM_CODE_ALIASES: Dict[str, str] = {"Lazada": "Shopee"}
+# 平台编码改名映射：老编码 → 当前编码。
+# 金蝶已改名为「澳霖金蝶云」（数据源目录也改成了 澳霖金蝶云库存），
+# 老角色手里的 platform:金蝶 靠这里自动归一，不用重新授权。
+# 澳霖（即时库存澳霖汇总）已从数据源移除，数据并入 澳霖金蝶云；
+# 保留 alias 是为了不让历史的 platform:澳霖 直接失效（归一后等同于澳霖金蝶云）。
+PLATFORM_CODE_ALIASES: Dict[str, str] = {
+    "Lazada": "Shopee",
+    "金蝶": "澳霖金蝶云",
+    "澳霖": "澳霖金蝶云",
+}
 
 # 子权限清单：平台编码 → [(子权限编码, 展示名, 仓库匹配规则)]
 PLATFORM_CHILDREN: Dict[str, List[Tuple[str, str, Dict[str, List[str]]]]] = {
+    # 国内仓两家公司各自一套金蝶云账，按 warehouse_type（数据来源文件名）区分
+    "澳霖金蝶云": [
+        ("澳霖金蝶云库存", "澳霖（生活科技）", {"warehouse_type": ["澳霖金蝶云"]}),
+    ],
+    "捷顺金蝶云": [
+        ("捷顺金蝶云库存", "捷顺（旅游制品）", {"warehouse_type": ["捷顺金蝶云"]}),
+    ],
     "亚马逊": [
         ("中邮英国", "中邮英国", {"warehouse_type": ["中邮英国"]}),
         ("中邮德国", "中邮德国", {"warehouse_type": ["中邮德国"]}),
@@ -69,14 +83,28 @@ PLATFORM_PARENT_NAME = "库存管理页面"
 
 
 def normalize_platform(code: str) -> str:
-    """平台编码归一：Lazada → Shopee（历史/手填别名兜底）"""
+    """平台编码归一：Lazada → Shopee、金蝶/澳霖 → 澳霖金蝶云（历史/手填别名兜底）"""
     return PLATFORM_CODE_ALIASES.get(code, code)
+
+
+def platform_code_variants(platform: str) -> List[str]:
+    """
+    某平台在库里可能存在的全部历史编码（含自身）。
+    用于数据范围过滤：老角色手里还是 platform:金蝶 / platform:澳霖 时，
+    归一成 澳霖金蝶云 后，仍要能命中库里 platform=金蝶 的历史仓库行。
+    """
+    code = normalize_platform(platform)
+    variants = [code]
+    for old, new in PLATFORM_CODE_ALIASES.items():
+        if new == code and old not in variants:
+            variants.append(old)
+    return variants
 
 
 def display_platform(platform: str, default: str = "-") -> str:
     """
-    平台对外展示名：Shopee 已合并 Lazada，页面统一显示 Shopee & Lazada。
-    只影响展示文案，库里 platform 字段和权限码仍是 Shopee（否则要动历史数据+已授权角色）。
+    平台对外展示名：Shopee 已合并 Lazada、金蝶已改名澳霖金蝶云，页面统一显示新名字。
+    只影响展示文案，不改库里 platform 字段（否则要连带迁移历史数据和已授权角色）。
     """
     if not platform:
         return default

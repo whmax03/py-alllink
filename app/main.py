@@ -52,8 +52,8 @@ def init_default_data():
             {"name": "转运库存Tab", "code": "tab:transit", "type": "tab"},
             {"name": "转运明细Tab", "code": "tab:transit_detail", "type": "tab"},
             # 平台权限（挂在库存管理树下）
-            {"name": "金蝶平台", "code": "platform:金蝶", "type": "platform"},
-            {"name": "澳霖平台", "code": "platform:澳霖", "type": "platform"},
+            {"name": "澳霖金蝶云平台", "code": "platform:澳霖金蝶云", "type": "platform"},
+            {"name": "捷顺金蝶云平台", "code": "platform:捷顺金蝶云", "type": "platform"},
             {"name": "亚马逊平台", "code": "platform:亚马逊", "type": "platform"},
             {"name": "eBay平台", "code": "platform:eBay", "type": "platform"},
             {"name": "Shopee平台", "code": "platform:Shopee", "type": "platform"},

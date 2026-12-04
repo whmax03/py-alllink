@@ -1,0 +1,233 @@
+{
+  "permissions": [
+    {
+      "id": 14,
+      "name": "亚马逊平台",
+      "code": "platform:亚马逊",
+      "type": "platform",
+      "description": null,
+      "created_at": "2026-11-23T06:20:53",
+      "parent_code": "库存管理页面"
+    },
+    {
+      "id": 15,
+      "name": "eBay平台",
+      "code": "platform:eBay",
+      "type": "platform",
+      "description": null,
+      "created_at": "2026-11-23T06:20:54",
+      "parent_code": "库存管理页面"
+    },
+    {
+      "id": 16,
+      "name": "Shopee & Lazada平台",
+      "code": "platform:Shopee",
+      "type": "platform",
+      "description": null,
+      "created_at": "2026-11-23T06:20:54",
+      "parent_code": "库存管理页面"
+    },
+    {
+      "id": 17,
+      "name": "Tiktok平台",
+      "code": "platform:Tiktok",
+      "type": "platform",
+      "description": null,
+      "created_at": "2026-11-23T06:20:54",
+      "parent_code": "库存管理页面"
+    },
+    {
+      "id": 24,
+      "name": "欧洲速派捷平台",
+      "code": "platform:欧洲速派捷",
+      "type": "platform",
+      "description": null,
+      "created_at": "2026-12-01T01:52:22",
+      "parent_code": "库存管理页面"
+    },
+    {
+      "id": 25,
+      "name": "中邮英国",
+      "code": "platform:亚马逊:中邮英国",
+      "type": "platform",
+      "description": "亚马逊平台 / 中邮英国",
+      "created_at": "2026-12-02T02:12:22",
+      "parent_code": "platform:亚马逊"
+    },
+    {
+      "id": 26,
+      "name": "中邮德国",
+      "code": "platform:亚马逊:中邮德国",
+      "type": "platform",
+      "description": "亚马逊平台 / 中邮德国",
+      "created_at": "2026-12-02T02:12:22",
+      "parent_code": "platform:亚马逊"
+    },
+    {
+      "id": 27,
+      "name": "VC海外仓德国站",
+      "code": "platform:亚马逊:VC海外仓德国站",
+      "type": "platform",
+      "description": "亚马逊平台 / VC海外仓德国站",
+      "created_at": "2026-12-02T02:12:22",
+      "parent_code": "platform:亚马逊"
+    },
+    {
+      "id": 28,
+      "name": "字米美国",
+      "code": "platform:亚马逊:字米美国",
+      "type": "platform",
+      "description": "亚马逊平台 / 字米美国",
+      "created_at": "2026-12-02T02:12:22",
+      "parent_code": "platform:亚马逊"
+    },
+    {
+      "id": 29,
+      "name": "字米前置转运仓美国",
+      "code": "platform:亚马逊:字米前置转运仓美国",
+      "type": "platform",
+      "description": "亚马逊平台 / 字米前置转运仓美国",
+      "created_at": "2026-12-02T02:12:22",
+      "parent_code": "platform:亚马逊"
+    },
+    {
+      "id": 30,
+      "name": "澳大利亚-AU",
+      "code": "platform:eBay:澳大利亚-AU",
+      "type": "platform",
+      "description": "eBay平台 / 澳大利亚-AU",
+      "created_at": "2026-12-02T02:12:22",
+      "parent_code": "platform:eBay"
+    },
+    {
+      "id": 31,
+      "name": "英国-UK",
+      "code": "platform:eBay:英国-UK",
+      "type": "platform",
+      "description": "eBay平台 / 英国-UK",
+      "created_at": "2026-12-02T02:12:22",
+      "parent_code": "platform:eBay"
+    },
+    {
+      "id": 32,
+      "name": "菲律宾",
+      "code": "platform:Shopee:菲律宾",
+      "type": "platform",
+      "description": "Shopee & Lazada平台 / 菲律宾",
+      "created_at": "2026-12-02T02:12:22",
+      "parent_code": "platform:Shopee"
+    },
+    {
+      "id": 33,
+      "name": "马来西亚",
+      "code": "platform:Shopee:马来西亚",
+      "type": "platform",
+      "description": "Shopee & Lazada平台 / 马来西亚",
+      "created_at": "2026-12-02T02:12:22",
+      "parent_code": "platform:Shopee"
+    },
+    {
+      "id": 34,
+      "name": "泰国",
+      "code": "platform:Shopee:泰国",
+      "type": "platform",
+      "description": "Shopee & Lazada平台 / 泰国",
+      "created_at": "2026-12-02T02:12:22",
+      "parent_code": "platform:Shopee"
+    },
+    {
+      "id": 35,
+      "name": "印尼",
+      "code": "platform:Shopee:印尼",
+      "type": "platform",
+      "description": "Shopee & Lazada平台 / 印尼",
+      "created_at": "2026-12-02T02:12:22",
+      "parent_code": "platform:Shopee"
+    },
+    {
+      "id": 36,
+      "name": "马来西亚",
+      "code": "platform:Tiktok:马来西亚",
+      "type": "platform",
+      "description": "Tiktok平台 / 马来西亚",
+      "created_at": "2026-12-02T02:12:22",
+      "parent_code": "platform:Tiktok"
+    },
+    {
+      "id": 37,
+      "name": "泰国",
+      "code": "platform:Tiktok:泰国",
+      "type": "platform",
+      "description": "Tiktok平台 / 泰国",
+      "created_at": "2026-12-02T02:12:22",
+      "parent_code": "platform:Tiktok"
+    },
+    {
+      "id": 38,
+      "name": "澳霖金蝶云平台",
+      "code": "platform:澳霖金蝶云",
+      "type": "platform",
+      "description": null,
+      "created_at": "2026-12-03T02:47:03",
+      "parent_code": null
+    },
+    {
+      "id": 39,
+      "name": "捷顺金蝶云平台",
+      "code": "platform:捷顺金蝶云",
+      "type": "platform",
+      "description": null,
+      "created_at": "2026-12-03T02:54:04",
+      "parent_code": null
+    },
+    {
+      "id": 40,
+      "name": "澳霖（生活科技）",
+      "code": "platform:澳霖金蝶云:澳霖金蝶云库存",
+      "type": "platform",
+      "description": null,
+      "created_at": null,
+      "parent_code": null
+    },
+    {
+      "id": 41,
+      "name": "捷顺（旅游制品）",
+      "code": "platform:捷顺金蝶云:捷顺金蝶云库存",
+      "type": "platform",
+      "description": null,
+      "created_at": null,
+      "parent_code": null
+    },
+    {
+      "id": 42,
+      "name": "派速捷德国",
+      "code": "platform:欧洲速派捷:派速捷德国",
+      "type": "platform",
+      "description": null,
+      "created_at": null,
+      "parent_code": null
+    }
+  ],
+  "role_permissions": [
+    {
+      "role_id": 11,
+      "permission_id": 14
+    },
+    {
+      "role_id": 3,
+      "permission_id": 15
+    },
+    {
+      "role_id": 12,
+      "permission_id": 15
+    },
+    {
+      "role_id": 3,
+      "permission_id": 16
+    },
+    {
+      "role_id": 11,
+      "permission_id": 24
+    }
+  ]
+}

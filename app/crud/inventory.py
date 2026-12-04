@@ -248,7 +248,7 @@ def get_inventory_page(db: Session, pageNo: int = 1, pageSize: int = 20,
     sku: 模糊搜索 SKU 或中英文名称
     warehouse_id: 按仓库筛选
     wh_type: 按仓库类型筛选（domestic/overseas）
-    platform: 按平台筛选（eBay/Shopee/Tiktok/亚马逊/金蝶/ERP）
+    platform: 按平台筛选（eBay/Shopee/Tiktok/亚马逊/澳霖金蝶云/ERP）
     country: 按国家筛选
     warehouse_type: 按数据来源文件名筛选（如 中邮英国/AU仓库/泰国 等）
     allowed_platforms: 数据权限平台白名单（None=admin不过滤；list=仅这些平台，空list=无权限）
@@ -499,6 +499,46 @@ def _existing_inventory_key(inv: Inventory) -> tuple:
         "raw_data": raw,
         "stock_batch": raw.get("库存类型"),
     })
+
+
+def migrate_legacy_tiktok_skus(db: Session, items: List[dict]) -> int:
+    """
+    Tiktok「商家内部SKU」被规整之后，库里历史行还存着原始脏值
+    （如 `GLGBP-245814请问请问企鹅`），按业务键对不上新行 →
+    batch_import 会把它当「已下架」+「新增一条」，id / 备注 / 责任人全部丢。
+
+    这里在导入前先按 (主商品ID, 仓库名) 找到这些历史行，把 sku 直接改成规整后的值。
+    raw_data 里的「商家内部SKU」保持原值（追溯用），只动 inventory.sku 这一列。
+
+    返回改写的行数。
+    """
+    from app.models.inventory import Inventory as InvModel
+
+    targets: Dict[Tuple[str, str], str] = {}
+    for it in items:
+        raw = it.get("raw_data") or {}
+        raw_sku = _norm_key_part(raw.get("商家内部SKU"))
+        new_sku = _norm_key_part(it.get("sku"))
+        if not raw_sku or not new_sku or raw_sku == new_sku:
+            continue
+        wh_name = (it.get("warehouse") or {}).get("name") or ""
+        targets[(raw_sku, wh_name)] = new_sku
+
+    if not targets:
+        return 0
+
+    fixed = 0
+    for (raw_sku, wh_name), new_sku in targets.items():
+        q = (
+            db.query(InvModel)
+            .filter(InvModel.sku == raw_sku, InvModel.warehouse.has(name=wh_name))
+        )
+        for inv in q.all():
+            inv.sku = new_sku
+            fixed += 1
+    if fixed:
+        db.flush()
+    return fixed
 
 
 def batch_import(db: Session, data: Dict[str, list],

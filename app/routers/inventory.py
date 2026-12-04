@@ -66,10 +66,10 @@ def import_all(
             ),
         )
 
-    # 清理旧的海外仓金蝶仓库记录（金蝶已迁移到国内仓）
+    # 清理旧的海外仓金蝶仓库记录（金蝶已迁移到国内仓；平台名后改为 澳霖金蝶云，两个名字都清）
     from app.models.inventory import Warehouse
     jindie_overseas_whs = db.query(Warehouse).filter(
-        Warehouse.type == "overseas", Warehouse.platform == "金蝶"
+        Warehouse.type == "overseas", Warehouse.platform.in_(["金蝶", "澳霖金蝶云"])
     ).all()
     jindie_wh_count = len(jindie_overseas_whs)
     for wh in jindie_overseas_whs:
@@ -107,7 +107,7 @@ def import_domestic(
     current_user: User = Depends(require_permission("data:import")),
 ):
     """
-    仅导入国内仓数据（金蝶+澳霖）。
+    仅导入国内仓数据（澳霖金蝶云+澳霖）。
 
     走与 import-all 相同的 upsert 流程，因此：
       - 国内仓已有行的 id / 备注 / 责任人保留，数量与导入时间刷新
@@ -316,6 +316,11 @@ def import_tiktok(
     if not items:
         raise HTTPException(status_code=400, detail="未读取到 Tiktok 数据，请检查 海外仓/Tiktok 目录")
 
+    # 商家内部SKU 被运营填成「主商品ID + 备注文字」时，会被规整成主商品ID（原始值留 raw_data）。
+    # 库里旧行存的还是那串脏 SKU，按业务键对不上 → 会整批新增 + 旧行下架。
+    # 这里先把脏 SKU 的历史行改写成规整后的 SKU，让业务键命中、原地更新（id/备注/责任人保留）。
+    fixed = crud_inventory.migrate_legacy_tiktok_skus(db, items)
+
     stats = crud_inventory.batch_import(
         db, {"domestic": [], "overseas": items},
         scope_wh_types=["overseas"],
@@ -329,6 +334,7 @@ def import_tiktok(
         "inserted": stats["inserted"],
         "updated": stats["updated"],
         "deactivated": stats["deactivated"],
+        "skuFixed": fixed,
         "warehouses": sorted({i["warehouse"]["name"] for i in items}),
         "message": (
             f"Tiktok 导入 {stats['total']} 条（新增 {stats['inserted']}、更新 {stats['updated']}、"
@@ -427,7 +433,7 @@ def list_domestic(
     pageNo: int = Query(1, ge=1),
     pageSize: int = Query(20, ge=1, le=500),
     sku: Optional[str] = Query(None, description="模糊搜索SKU或名称"),
-    platform: Optional[str] = Query(None, description="按平台筛选: 金蝶/澳霖"),
+    platform: Optional[str] = Query(None, description="按平台筛选: 澳霖金蝶云/澳霖"),
     country: Optional[str] = Query(None, description="按国家筛选"),
     warehouse_type: Optional[str] = Query(None, description="按数据来源文件名筛选"),
     sort_by: Optional[str] = Query(None, description="排序字段，支持 stock_qty / inbound_at"),
@@ -438,7 +444,7 @@ def list_domestic(
 ):
     """
     分页查询国内仓库存，支持以下筛选方式（可组合）：
-    - platform: 按平台筛选（金蝶/澳霖）
+    - platform: 按平台筛选（澳霖金蝶云/澳霖）
     - country: 按国家筛选
     - warehouse_type: 按数据来源文件名筛选
     - sku: 模糊搜索SKU或名称
@@ -701,7 +707,7 @@ def _build_export(scope: str, params: dict, db: Session, current_user: User):
 def export_domestic(
     mode: str = Query("filtered", description="all=全量 / filtered=按筛选"),
     sku: Optional[str] = Query(None, description="模糊搜索SKU或名称"),
-    platform: Optional[str] = Query(None, description="按平台筛选: 金蝶/澳霖"),
+    platform: Optional[str] = Query(None, description="按平台筛选: 澳霖金蝶云/澳霖"),
     country: Optional[str] = Query(None, description="按国家筛选"),
     warehouse_type: Optional[str] = Query(None, description="按数据来源文件名筛选"),
     sort_by: Optional[str] = Query(None, description="排序字段，目前支持 stock_qty"),
