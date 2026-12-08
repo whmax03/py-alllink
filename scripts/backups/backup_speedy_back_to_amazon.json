@@ -1,0 +1,96 @@
+{
+  "created_at": "2026-12-07T09:48:19",
+  "warehouses": [
+    {
+      "id": 146,
+      "name": "欧洲速派捷-派速捷德国-DE06",
+      "code": "DE06",
+      "type": "overseas",
+      "platform": "欧洲速派捷",
+      "country": null,
+      "warehouse_type": "派速捷德国"
+    }
+  ],
+  "permissions": [
+    {
+      "id": 24,
+      "name": "欧洲速派捷平台",
+      "code": "platform:欧洲速派捷",
+      "type": "platform",
+      "role_ids": []
+    },
+    {
+      "id": 42,
+      "name": "派速捷德国",
+      "code": "platform:欧洲速派捷:派速捷德国",
+      "type": "platform",
+      "role_ids": []
+    }
+  ],
+  "role_permissions": [
+    {
+      "role_id": 3,
+      "permission_id": 5
+    },
+    {
+      "role_id": 3,
+      "permission_id": 6
+    },
+    {
+      "role_id": 3,
+      "permission_id": 7
+    },
+    {
+      "role_id": 11,
+      "permission_id": 7
+    },
+    {
+      "role_id": 12,
+      "permission_id": 7
+    },
+    {
+      "role_id": 11,
+      "permission_id": 14
+    },
+    {
+      "role_id": 3,
+      "permission_id": 15
+    },
+    {
+      "role_id": 12,
+      "permission_id": 15
+    },
+    {
+      "role_id": 3,
+      "permission_id": 16
+    },
+    {
+      "role_id": 3,
+      "permission_id": 18
+    },
+    {
+      "role_id": 11,
+      "permission_id": 18
+    },
+    {
+      "role_id": 12,
+      "permission_id": 18
+    },
+    {
+      "role_id": 3,
+      "permission_id": 23
+    },
+    {
+      "role_id": 11,
+      "permission_id": 23
+    },
+    {
+      "role_id": 12,
+      "permission_id": 23
+    },
+    {
+      "role_id": 3,
+      "permission_id": 39
+    }
+  ]
+}

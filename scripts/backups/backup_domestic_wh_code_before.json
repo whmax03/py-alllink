@@ -1,0 +1,22 @@
+[
+  {
+    "id": 159,
+    "name": "捷顺成品仓",
+    "code": "洁具成品仓库",
+    "type": "domestic",
+    "platform": "捷顺金蝶云",
+    "country": "中国",
+    "warehouse_type": "捷顺金蝶云",
+    "created_at": "2026-12-03 02:54:12"
+  },
+  {
+    "id": 160,
+    "name": "澳霖成品仓",
+    "code": "成品库",
+    "type": "domestic",
+    "platform": "澳霖金蝶云",
+    "country": "中国",
+    "warehouse_type": "澳霖金蝶云",
+    "created_at": "2026-12-03 02:54:16"
+  }
+]

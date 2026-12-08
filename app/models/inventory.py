@@ -21,7 +21,9 @@ class Warehouse(Base):
     type: domestic（国内仓）/ overseas（海外仓）
     platform: 平台（ERP系统 / Shopee / Tiktok / eBay / 亚马逊）
     country: 国家
-    code: 仓库编码（如 洁具成品仓库 / TH-BKK-03 / DE06）
+    code: 仓库编码（如 澳霖成品仓 / TH-BKK-03 / DE06）
+          国内仓与业务规则变更后 name 同值（前端「仓库」列展示的就是 code）；
+          海外仓是源表里的仓库代码
     """
     __tablename__ = "warehouse"
 

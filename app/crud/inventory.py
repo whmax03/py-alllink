@@ -51,9 +51,10 @@ EBAY_EXTRA_EXPORT_COLUMNS: List[Tuple[str, str]] = [
     ("age_max", "库龄段内最大库龄"),
 ]
 
-# 欧洲速派捷专属列：源表有「库龄」（天）。
+# 派速捷德国专属列：源表有「库龄」（天）。
 # 合并成一条库存后，主列取「最大库龄」（最老那批，与页面表格同一口径），
-# 另附「库龄分布」保留各批次原值。其他平台没有这组字段。
+# 另附「库龄分布」保留各批次原值。该仓已并回亚马逊平台（warehouse_type=派速捷德国），
+# 亚马逊下其它仓与其它平台都没有这组字段。
 EUROPE_SPEEDY_EXTRA_EXPORT_COLUMNS: List[Tuple[str, str]] = [
     ("age_days", "库龄（天）"),
     ("age_days_list", "库龄分布"),
@@ -562,7 +563,7 @@ def batch_import(db: Session, data: Dict[str, list],
         全量导入传 None（所有仓库都参与）；只导国内仓时传 ["domestic"]，
         否则未参与的海外仓会被误判为「本次消失」而整体下架。
     deactivate_scope_platforms: 进一步把「下架比对」限定到这些平台。
-        只导某个平台（如 Shopee / 欧洲速派捷）时传它，
+        只导某个平台（如 Shopee / 亚马逊）时传它，
         否则同仓库类型下其它平台的现有行会被误标下架。
     deactivate_scope_wh_type_names: 再进一步限定到 warehouse_type（数据来源文件名）。
         只导亚马逊的某一个仓（如 中邮英国）时传 ["中邮英国"]，

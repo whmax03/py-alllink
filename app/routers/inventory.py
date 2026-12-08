@@ -146,18 +146,19 @@ def import_domestic(
     )
 
 
-@router.post("/import/europe-speedy", summary="仅导入欧洲速派捷库存")
+@router.post("/import/europe-speedy", summary="仅导入派速捷德国库存（亚马逊平台）")
 def import_europe_speedy(
     db: Session = Depends(get_db),
     current_user: User = Depends(require_permission("data:import")),
 ):
     """
-    仅导入「海外仓/欧洲速派捷」下的文件，平台固定为 欧洲速派捷。
+    仅导入「海外仓/亚马逊/派速捷德国.xls」，归属 亚马逊 / 派速捷德国。
 
     与 import-all 相同的 upsert 语义：
       - 命中行 id / 备注 / 责任人保留，数量与入库时间刷新
       - 本次 Excel 中消失的行标记为已下架
-      - **不影响其他平台**（只比对海外仓 + 欧洲速派捷范围内的现有行）
+      - **不影响其他仓**：下架比对限定在 海外仓 + 亚马逊 + warehouse_type=派速捷德国，
+        亚马逊下其它仓（中邮德国/字米美国…）不会被误标下架
     """
     from app.core.excel_reader import read_europe_speedy_inventory
     try:
@@ -166,13 +167,14 @@ def import_europe_speedy(
         raise HTTPException(status_code=500, detail=f"读取Excel失败: {str(e)}")
 
     if not items:
-        raise HTTPException(status_code=400, detail="未读取到欧洲速派捷数据，请检查 海外仓/欧洲速派捷 目录")
+        raise HTTPException(status_code=400, detail="未读取到派速捷德国数据，请检查 海外仓/亚马逊/派速捷德国.xls")
 
     data = {"domestic": [], "overseas": items}
     stats = crud_inventory.batch_import(
         db, data,
         scope_wh_types=["overseas"],
-        deactivate_scope_platforms=["欧洲速派捷"],
+        deactivate_scope_platforms=["亚马逊"],
+        deactivate_scope_wh_type_names=["派速捷德国"],
     )
     return {
         "total_rows": len(items),
@@ -182,7 +184,7 @@ def import_europe_speedy(
         "deactivated": stats["deactivated"],
         "warehouses": sorted({i["warehouse"]["name"] for i in items}),
         "message": (
-            f"欧洲速派捷导入 {stats['total']} 条（新增 {stats['inserted']}、更新 {stats['updated']}、"
+            f"派速捷德国导入 {stats['total']} 条（新增 {stats['inserted']}、更新 {stats['updated']}、"
             f"下架 {stats['deactivated']}），库存合计 {sum(i.get('stock_qty') or 0 for i in items):g}"
         ),
     }
@@ -658,8 +660,10 @@ def _build_export(scope: str, params: dict, db: Session, current_user: User):
     # eBay 专属列（库龄 / 库龄段内最大库龄）：只在该平台导出时追加，与页面表格一致
     if scope == "overseas" and params.get("platform") == "eBay":
         columns = list(columns) + list(crud_inventory.EBAY_EXTRA_EXPORT_COLUMNS)
-    # 欧洲速派捷专属列（库龄天数 / 库龄分布）
-    if scope == "overseas" and params.get("platform") == "欧洲速派捷":
+    # 派速捷德国专属列（库龄天数 / 库龄分布）：派速捷德国已并回亚马逊平台，
+    # 所以判定条件是「亚马逊 + warehouse_type=派速捷德国」而不是平台名
+    if scope == "overseas" and params.get("platform") == "亚马逊" \
+            and params.get("warehouse_type") == "派速捷德国":
         columns = list(columns) + list(crud_inventory.EUROPE_SPEEDY_EXTRA_EXPORT_COLUMNS)
 
     try:

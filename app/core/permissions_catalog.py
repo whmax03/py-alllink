@@ -24,7 +24,6 @@ PLATFORM_LABELS: Dict[str, str] = {
     "澳霖金蝶云": "澳霖金蝶云平台",
     "捷顺金蝶云": "捷顺金蝶云平台",
     "亚马逊": "亚马逊平台",
-    "欧洲速派捷": "欧洲速派捷平台",
     "eBay": "eBay平台",
     "Shopee": "Shopee & Lazada平台",
     "Tiktok": "Tiktok平台",
@@ -35,10 +34,13 @@ PLATFORM_LABELS: Dict[str, str] = {
 # 老角色手里的 platform:金蝶 靠这里自动归一，不用重新授权。
 # 澳霖（即时库存澳霖汇总）已从数据源移除，数据并入 澳霖金蝶云；
 # 保留 alias 是为了不让历史的 platform:澳霖 直接失效（归一后等同于澳霖金蝶云）。
+# 欧洲速派捷曾独立成平台，现已并回亚马逊（仓库类型仍是「派速捷德国」），
+# 老角色手里的 platform:欧洲速派捷 靠这里归一，不用重新授权。
 PLATFORM_CODE_ALIASES: Dict[str, str] = {
     "Lazada": "Shopee",
     "金蝶": "澳霖金蝶云",
     "澳霖": "澳霖金蝶云",
+    "欧洲速派捷": "亚马逊",
 }
 
 # 子权限清单：平台编码 → [(子权限编码, 展示名, 仓库匹配规则)]
@@ -56,9 +58,7 @@ PLATFORM_CHILDREN: Dict[str, List[Tuple[str, str, Dict[str, List[str]]]]] = {
         ("VC海外仓德国站", "VC海外仓德国站", {"warehouse_type": ["VC海外仓德国站"]}),
         ("字米美国", "字米美国", {"warehouse_type": ["字米美国"]}),
         ("字米前置转运仓美国", "字米前置转运仓美国", {"warehouse_type": ["字米前置转运仓美国"]}),
-    ],
-    # 欧洲速派捷目前只有德国一个仓（海外仓/欧洲速派捷/派速捷德国.xls）
-    "欧洲速派捷": [
+        # 派速捷德国（海外仓/亚马逊/派速捷德国.xls）已并回亚马逊平台
         ("派速捷德国", "派速捷德国", {"warehouse_type": ["派速捷德国"]}),
     ],
     "eBay": [

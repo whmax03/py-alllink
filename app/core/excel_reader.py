@@ -388,6 +388,47 @@ DOMESTIC_PLATFORM_WH_PREFIX: Dict[str, str] = {
     "澳霖金蝶云": "金蝶",
 }
 
+# ---------- 国内仓仓库展示名规则（业务口径，长期有效）----------
+# 源表里的「仓库名称」是金蝶云的内部叫法（成品库 / 洁具成品仓库），
+# 业务上要统一成「<公司>成品仓」。规则按「平台 + 源表仓名」命中：
+#
+#   澳霖金蝶云  成品仓        → 澳霖成品仓
+#   捷顺金蝶云  洁具成品仓库   → 捷顺成品仓
+#
+# 这里是**唯一权威来源**：read_domestic_inventory() 每次导入都走这张表，
+# 脚本/接口重新导入、全量导入都会得到同一个名字，不会因为名字漂移把数据拆成两批。
+# 命中的仓库 name 与 code 都写成映射结果（前端「仓库」列展示的就是 code，要与 name 一致）；
+# 源表原仓名仍保留在 raw_data["仓库名称"]。
+# 源表以后新增别的仓，不在表里就按「前缀-原仓名」的默认规则取名，不需要改代码。
+#
+# 注意：改名必须同步迁移已有 warehouse 行（见 scripts/rename_domestic_warehouses.py），
+# 否则导入时仓库名对不上，会新增一批仓库并把旧库存整体下架。
+DOMESTIC_WAREHOUSE_NAME_RULES: Dict[str, Dict[str, str]] = {
+    "澳霖金蝶云": {
+        "成品仓": "澳霖成品仓",      # 业务口径的规范名（源表如果改成这个也叫这个）
+        "成品库": "澳霖成品仓",      # 源表现名叫法
+    },
+    "捷顺金蝶云": {
+        "洁具成品仓库": "捷顺成品仓",
+    },
+}
+
+
+def domestic_warehouse_name(platform: str, source_name: str, prefix: Optional[str] = None) -> str:
+    """
+    国内仓仓库展示名：先查规则表，未命中按「<前缀>-<源表仓名>」兜底。
+
+    platform:    平台编码（澳霖金蝶云 / 捷顺金蝶云 / 澳霖…）
+    source_name: 源表「仓库名称」列的原值
+    prefix:      兜底用前缀，默认取 DOMESTIC_PLATFORM_WH_PREFIX
+    """
+    rules = DOMESTIC_WAREHOUSE_NAME_RULES.get(platform) or {}
+    mapped = rules.get(source_name)
+    if mapped:
+        return mapped
+    wh_prefix = prefix or DOMESTIC_PLATFORM_WH_PREFIX.get(platform, platform)
+    return f"{wh_prefix}-{source_name}"
+
 
 def _skip_domestic_row(d: dict) -> bool:
     """
@@ -419,6 +460,11 @@ def read_domestic_inventory() -> List[Dict[str, Any]]:
       旧版还有澳霖「即时库存汇总」格式（无批号、无库存组织），一并兼容。
 
     返回与海外仓完全一致的 inventory 行格式。
+
+    仓库展示名走 DOMESTIC_WAREHOUSE_NAME_RULES（业务口径），name 与 code 同值：
+      澳霖金蝶云 成品库 → 澳霖成品仓
+      捷顺金蝶云 洁具成品仓库 → 捷顺成品仓
+    源表原仓名仍保留在 raw_data["仓库名称"] 里，信息不丢。
     """
     base = os.path.join(ERP_DATA_SOURCE, "国内仓")
     result = []
@@ -454,12 +500,14 @@ def read_domestic_inventory() -> List[Dict[str, Any]]:
                     continue
 
                 warehouse_name = _to_str(d.get("仓库名称")) or "国内仓"
+                display_name = domestic_warehouse_name(platform, warehouse_name, wh_prefix)
                 qty = _to_float(d.get("库存量(主单位)")) or 0
                 avail = (_to_float(d.get("可用量(主单位)")) or 0) if has_available else qty
                 result.append({
                     "warehouse": {
-                        "name": f"{wh_prefix}-{warehouse_name}",
-                        "code": warehouse_name,
+                        # name 与 code 都用业务规则表的口径（澳霖成品仓 / 捷顺成品仓…）
+                        "name": display_name,
+                        "code": display_name,
                         "type": "domestic",
                         "platform": platform,
                         "country": "中国",
@@ -879,6 +927,11 @@ def read_amazon_inventory() -> List[Dict[str, Any]]:
         file_path = os.path.join(base, fname)
         if fname.startswith("~$"):
             continue
+        # 派速捷德国的表头是专用格式，由 read_europe_speedy_inventory() 负责；
+        # 万一它改成 .xlsx 放进来了，这里也要跳过，避免同一份数据被读两遍
+        if _is_speedy_file(file_path):
+            logger.info("跳过速派捷专用文件（由 read_europe_speedy_inventory 处理）: %s", fname)
+            continue
         wh_type = os.path.splitext(fname)[0]
         logger.info("读取亚马逊: %s", fname)
 
@@ -1074,10 +1127,20 @@ def read_amazon_inventory() -> List[Dict[str, Any]]:
     return result
 
 
-# ========== 海外仓 — 欧洲速派捷 ==========
+# ========== 海外仓 — 亚马逊 / 派速捷德国 ==========
+# 数据文件已随平台归属一起挪到「海外仓/亚马逊/派速捷德国.xls」（过去在 海外仓/欧洲速派捷/）。
+# 表头是速派捷专用格式，与亚马逊标准格式不同，所以仍由本文件下面的
+# read_europe_speedy_inventory() 单独读取，read_amazon_inventory() 会跳过它。
+# platform 写「亚马逊」、warehouse_type 仍是文件名（派速捷德国），
+# 权限与筛选都靠「亚马逊 + 派速捷德国」这一组条件命中。
 
 # 速派捷仓库串形如 "DE06[德国吉森仓]"，拆成 仓库代码 + 仓库中文名
 _SPEEDY_WH_RE = re.compile(r"^(?P<code>[^\[\]]+?)\s*\[(?P<label>[^\[\]]*)\]\s*$")
+
+# 速派捷专用表头特征列：产品sku + 库龄 + 入库单号。
+# read_amazon_inventory() 靠它把这些文件让给 read_europe_speedy_inventory()，
+# 同目录下的亚马逊标准文件（中邮英国/字米美国…）没有这组列。
+SPEEDY_HEADER_MARKERS = ("产品sku", "库龄", "入库单号")
 
 
 def _parse_speedy_warehouse(raw) -> tuple:
@@ -1089,9 +1152,29 @@ def _parse_speedy_warehouse(raw) -> tuple:
     return s, None
 
 
+def _is_speedy_file(file_path: str) -> bool:
+    """
+    判断文件是否为速派捷专用格式（而不是亚马逊标准格式）。
+
+    两个读取器共用「海外仓/亚马逊」目录，靠表头区分归属：
+    速派捷表头有 产品sku + 库龄 + 入库单号，亚马逊标准表头没有 库龄 / 入库单号。
+    只读首行表头，读不出来就当「不是速派捷」，交给亚马逊读取器兜底。
+    """
+    try:
+        rows = _read_excel(file_path)
+        parsed = _parse_rows(rows)
+    except Exception as e:
+        logger.warning("判定速派捷表头失败 %s: %s", os.path.basename(file_path), e)
+        return False
+    if not parsed:
+        return False
+    header = parsed[0]
+    return all(marker in header for marker in SPEEDY_HEADER_MARKERS)
+
+
 def read_europe_speedy_inventory() -> List[Dict[str, Any]]:
     """
-    读取「海外仓/欧洲速派捷」下的文件（.xls / .xlsx）。
+    读取「海外仓/亚马逊/派速捷德国.xls」。数据归属亚马逊平台。
 
     表头格式（与亚马逊标准格式不同）：
       产品sku / 产品名称 / 仓库 / 可售 / 冻结 / 合计可售 / 待出货 / 状态
@@ -1102,7 +1185,7 @@ def read_europe_speedy_inventory() -> List[Dict[str, Any]]:
     库存会被拆成碎片；所以按 (sku, 仓库, 入库单号) 合并成一行，
     数量相加，入库时间取「该批在架行里最早的上架时间」，原始行全部保留在 raw_data.rows。
     """
-    base = os.path.join(ERP_DATA_SOURCE, "海外仓", "欧洲速派捷")
+    base = os.path.join(ERP_DATA_SOURCE, "海外仓", "亚马逊")
     result = []
     if not os.path.isdir(base):
         return result
@@ -1110,9 +1193,12 @@ def read_europe_speedy_inventory() -> List[Dict[str, Any]]:
     for fname in sorted(os.listdir(base)):
         if not fname.endswith((".xlsx", ".xls")) or fname.startswith("~$"):
             continue
+        # 同目录还有亚马逊标准格式的文件，只认速派捷专用表头
+        if not _is_speedy_file(os.path.join(base, fname)):
+            continue
         file_path = os.path.join(base, fname)
         wh_type = os.path.splitext(fname)[0]          # 派速捷德国
-        logger.info("读取欧洲速派捷: %s", fname)
+        logger.info("读取派速捷德国（亚马逊）: %s", fname)
 
         rows = _read_excel(file_path)
         parsed = _parse_rows(rows)
@@ -1167,7 +1253,8 @@ def read_europe_speedy_inventory() -> List[Dict[str, Any]]:
             b["rows"].append({k: _to_str(v) for k, v in d.items()})
 
         for b in buckets.values():
-            wh_name = f"欧洲速派捷-{wh_type}-{b['wh_code']}" if b["wh_code"] else f"欧洲速派捷-{wh_type}"
+            # 仓库命名与亚马逊其它仓保持一致：亚马逊-<文件名>-<仓库代码>
+            wh_name = f"亚马逊-{wh_type}-{b['wh_code']}" if b["wh_code"] else f"亚马逊-{wh_type}"
             # 库龄（天）：源表按上架批次给值，一组内多个批次可能不同。
             # 顶层「库龄」取组内最小值（该 SKU 最新一批货的库龄，最保守的可用口径），
             # 完整分布留在「库龄列表」，需要看最老批次用「最大库龄」。
@@ -1179,7 +1266,7 @@ def read_europe_speedy_inventory() -> List[Dict[str, Any]]:
                     "name": wh_name,
                     "code": b["wh_code"],
                     "type": "overseas",
-                    "platform": "欧洲速派捷",
+                    "platform": "亚马逊",
                     "country": None,
                     # warehouse_type=文件名，子权限/分仓筛选都按它匹配
                     "warehouse_type": wh_type,
@@ -1213,7 +1300,7 @@ def read_europe_speedy_inventory() -> List[Dict[str, Any]]:
                 },
             })
 
-    logger.info("欧洲速派捷读取完成: %d 条", len(result))
+    logger.info("派速捷德国（亚马逊）读取完成: %d 条", len(result))
     return result
 
 
