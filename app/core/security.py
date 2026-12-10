@@ -28,7 +28,13 @@ ACCESS_TOKEN_EXPIRE_MINUTES = int(os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", "1440
 
 # ---------- OAuth2 ----------
 # auto_error=False：不自动抛 401，让我们自己区分"没传 token"和"token 过期"
-oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/auth/login", auto_error=False)
+# tokenUrl 指向 /auth/token（OAuth2 表单端点，供 Swagger UI 的 Authorize 使用）；
+# 前端 JSON 登录仍走 /auth/login，两者互不影响。
+oauth2_scheme = OAuth2PasswordBearer(
+    tokenUrl="/auth/token",
+    auto_error=False,
+    description="Swagger Authorize 用：username 填登录邮箱（email），password 填密码",
+)
 
 
 def hash_password(password: str) -> str:

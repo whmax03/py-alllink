@@ -2,6 +2,7 @@
 库存 CRUD：warehouse / goods / sku_mapping / inventory 的数据库操作
 """
 import json
+import logging
 from sqlalchemy.orm import Session, joinedload
 from sqlalchemy import func
 from typing import List, Optional, Tuple, Dict, Callable
@@ -440,6 +441,81 @@ def _norm_key_part(v) -> str:
     return "" if s in ("None", "nan", "NaN") else s
 
 
+def _merge_warehouse_aliases(db: Session, warehouse_cache: Dict[tuple, "Warehouse"]) -> int:
+    """
+    仓库别名归一（兼容历史遗留的「空代码」仓库名，幂等）。
+
+    背景：读取器曾为 Shopee 产出「Shopee-泰国-」（仓库代码列读到空）这类半截名，
+    后续版本修正为「Shopee-泰国-TH-BKK-03」。业务键含仓库名，名字不同 → 同一批
+    库存被判定为「旧行消失（下架）+ 新行插入」，两边各挂一套仓、数据翻倍。
+
+    触发条件（全部满足才合并，保守规则）：
+      - 同 platform + country + warehouse_type + type 分组内；
+      - 旧仓库 code 为空，且名字以「-」结尾（半截名形态）；
+      - 新仓库名以旧名字（去尾横杠）为前缀。
+    处理：
+      1) 旧仓库的库存行 warehouse_id 改指新仓库；
+      2) **同仓同业务键去重**：归一后同键两行并存（一行在架一行下架的历史重叠），
+         保留在架行/数据较新行，另一行删除——避免 upsert 命中其一、剩下成为死数据；
+      3) 删除旧仓库的 SKU 映射与空壳仓库本身；缓存同步更新。
+    排除项：eBay-AU-AU 与 eBay-AU-AUME 这类「两个真实仓库」——旧名以字母结尾、
+    code 非空，不满足触发条件，天然不会误伤。
+    返回合并掉的仓库数（0 = 无需归一，正常路径零开销）。
+    """
+    from collections import defaultdict
+    logger = logging.getLogger(__name__)
+
+    all_whs = list(warehouse_cache.values())
+    groups = defaultdict(list)
+    for wh in all_whs:
+        groups[(wh.platform, wh.country, wh.warehouse_type, wh.type)].append(wh)
+
+    merged = 0
+    for _key, ws in groups.items():
+        if len(ws) < 2:
+            continue
+        for old in list(ws):
+            # 只处理「半截名」：以 '-' 结尾且 code 为空（读取器拼名字时代码列为空）
+            if not (old.name and old.name.endswith("-") and not (old.code or "").strip()):
+                continue
+            base = old.name[:-1]  # 去掉尾横杠后的前缀
+            for new in ws:
+                if new.id == old.id or not new.name.startswith(base):
+                    continue
+                # 1) 旧仓库库存行改挂新仓库（行 id/备注/责任人保留）
+                n_rows = db.query(Inventory).filter(Inventory.warehouse_id == old.id).update(
+                    {Inventory.warehouse_id: new.id}, synchronize_session=False)
+                # 2) 同仓同 SKU 去重：归一后同 (warehouse_id, sku) 两行并存时
+                #    保留「在架优先，其次 id 大（数据较新）」的那行，另一行删除。
+                #    两行数量不同也可能真实（业务键多维度），仅同 SKU 完全同键时才删。
+                from sqlalchemy import text as _text
+                dup_del = db.execute(_text("""
+                    DELETE i1 FROM inventory i1
+                    JOIN inventory i2
+                      ON i2.warehouse_id = i1.warehouse_id
+                     AND i2.sku = i1.sku
+                     AND i2.sku IS NOT NULL AND i2.sku != ''
+                     AND (i2.is_active > i1.is_active
+                          OR (i2.is_active = i1.is_active AND i2.id > i1.id))
+                    WHERE i1.warehouse_id = :wid
+                """), {"wid": new.id}).rowcount
+                # 3) 旧仓库的 SKU 映射删除（新仓库按需重建），空壳仓库删除
+                db.query(SkuMapping).filter(SkuMapping.warehouse_id == old.id).delete(
+                    synchronize_session=False)
+                db.query(Warehouse).filter(Warehouse.id == old.id).delete(
+                    synchronize_session=False)
+                # 缓存出栈
+                for k in [k for k, v in list(warehouse_cache.items()) if v.id == old.id]:
+                    del warehouse_cache[k]
+                merged += 1
+                logger.info("仓库别名归一: %r(%s行迁入,去重删%s行) → %r",
+                            old.name, n_rows, dup_del, new.name)
+                break  # 一个旧仓库只归一到第一个匹配的新仓库
+    if merged:
+        db.flush()
+    return merged
+
+
 def inventory_business_key(item: dict) -> tuple:
     """
     库存业务键（决定「是不是同一行库存」）。
@@ -592,6 +668,17 @@ def batch_import(db: Session, data: Dict[str, list],
     warehouse_cache = {}  # (name, type, warehouse_type) -> Warehouse
     for wh in db.query(Warehouse).all():
         warehouse_cache[(wh.name, wh.type, wh.warehouse_type)] = wh
+
+    # ---------- 仓库别名归一（兼容历史遗留的「空代码」仓库名） ----------
+    # 背景：读取器曾为 Shopee 产出「Shopee-泰国-」（仓库代码列读到空）这类名字，
+    # 后续版本修正为「Shopee-泰国-TH-BKK-03」。业务键含仓库名，名字不同 → 同一批
+    # 库存被判定为「旧行消失（下架）+ 新行插入」，数据翻倍且全部下架。
+    # 兼容规则（保守，只处理明确的别名形态）：
+    #   同 platform+country+warehouse_type 下，旧名 A 是新名 B 的前缀、且 A 的 code 为空、
+    #   A 名字本身不以仓库代码字符结尾（排除 eBay-AU-AU / eBay-AU-AUME 这类两个真实仓库），
+    #   → 把 A 视为 B 的别名：A 的库存行改挂 B，行 id/备注/责任人保留，然后删除空壳 A。
+    # 幂等：归一后的下次导入，A 已不存在，规则自然不再触发。
+    _merge_warehouse_aliases(db, warehouse_cache)
 
     goods_cache = {}  # (name, spec or "") -> Goods
     for g in db.query(Goods).all():

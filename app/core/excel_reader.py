@@ -7,7 +7,7 @@ Excel 读取服务 — 读取 ERP 数据源目录下的所有库存 Excel 文件
   │   └── 澳霖金蝶云库存/澳霖金蝶云.xlsx           (金蝶云国内仓，原「金蝶」目录)
   └── 海外仓/
       ├── Shopee/  (印尼.xls/泰国.xlsx/菲律宾.xlsx/马来.xlsx)
-      ├── Tiktok/  (泰国库存.xlsx/马来库存.xlsx)
+      ├── Tiktok/  (泰国库存.xlsx/马来库存.xlsx + 印尼/子目录)
       ├── eBay/    (AU仓库.xlsx/UK仓库.xlsx)
       └── 亚马逊/  (VC海外仓德国站/中邮德国/中邮英国/字米前置转运仓美国/字米美国/派速捷德国)
 
@@ -646,7 +646,14 @@ def read_ebay_inventory() -> List[Dict[str, Any]]:
 # ========== 海外仓 — Shopee ==========
 
 def read_shopee_inventory() -> List[Dict[str, Any]]:
-    """读取 Shopee 各国家文件（兼容两种表头格式）"""
+    """
+    读取 Shopee 各国家文件（兼容多种表头格式）。
+
+    - 印尼.xls（新格式）：每 sheet 一个仓库，sheet 名即仓库名（三宝垄仓库/雅加达仓库），
+      列：库存SKU | 库存量 | 产品中文名 | 入库时间（与 Tiktok 印尼同款极简表）
+    - 泰国/菲律宾/马来.xlsx：新版表头含「仓库代码」列（TH-BKK-03 等）；
+      旧版表头含「仓库名称/编码」列。
+    """
     base = os.path.join(ERP_DATA_SOURCE, "海外仓", "Shopee")
     result = []
 
@@ -662,6 +669,58 @@ def read_shopee_inventory() -> List[Dict[str, Any]]:
         country = country_map.get(wh_type, wh_type)
         logger.info("读取 Shopee: %s", fname)
 
+        # 印尼新格式：.xls 且首个 sheet 表头为极简四列（库存SKU/库存量/产品中文名/入库时间）
+        # → 每个 sheet 一个仓库，sheet 名即仓库名
+        if fname.endswith(".xls"):
+            try:
+                import xlrd
+                wb = xlrd.open_workbook(file_path)
+                sheet0 = wb.sheet_by_index(0)
+                hdr0 = tuple(_to_str(sheet0.cell_value(0, c)) for c in range(sheet0.ncols))
+                is_simple = ("库存SKU" in hdr0 and "库存量" in hdr0 and "仓库" not in hdr0)
+                if is_simple:
+                    for si in range(wb.nsheets):
+                        sheet = wb.sheet_by_index(si)
+                        sheet_name = (sheet.name or "").strip()
+                        # 仓库名带平台+国家前缀：与其他平台命名一致（Tiktok-印度尼西亚-三宝垄仓库），
+                        # 跨平台同名仓（Shopee 与 Tiktok 都有三宝垄仓库）业务键才不会相撞
+                        wh_name = f"Shopee-{country}-{sheet_name}" if sheet_name else f"Shopee-{country}"
+                        srows = [tuple(sheet.cell_value(r, c) for c in range(sheet.ncols))
+                                 for r in range(sheet.nrows)]
+                        parsed = _parse_rows(srows)
+                        if not parsed:
+                            continue
+                        logger.info("读取 Shopee 印尼 sheet: %s（%d 行）", wh_name, len(parsed))
+                        for d in parsed:
+                            result.append({
+                                "warehouse": {
+                                    "name": wh_name,
+                                    "code": sheet_name,
+                                    "type": "overseas",
+                                    "platform": "Shopee",
+                                    "country": country,
+                                    "warehouse_type": wh_type,
+                                },
+                                "sku": _to_str(d.get("库存SKU")),
+                                "name_cn": _to_str(d.get("产品中文名")),
+                                "name_en": None,
+                                "spec": None,
+                                "barcode": None,
+                                "stock_qty": _to_float(d.get("库存量")) or 0,
+                                "available_qty": _to_float(d.get("库存量")) or 0,
+                                "frozen_qty": 0,
+                                "outbound_qty": 0,
+                                "inbound_qty": 0,
+                                "inbound_at": _to_datetime(d.get("入库时间")),
+                                "raw_data": {k: _to_str(v) for k, v in d.items()},
+                            })
+                    wb.release_resources()
+                    continue  # 印尼文件处理完毕，走下一个文件
+                wb.release_resources()
+            except ImportError:
+                pass  # 无 xlrd 则继续按旧路径读（.xls 老版格式）
+
+        # 旧印尼格式 / 泰国/菲律宾/马来（xlsx 或带完整列的 xls）
         rows = _read_excel(file_path)
         parsed = _parse_rows(rows)
         if not parsed:
@@ -669,8 +728,8 @@ def read_shopee_inventory() -> List[Dict[str, Any]]:
 
         first = parsed[0]
 
-        if "库存SKU" in first:
-            # 印尼.xls 格式：产品中文名 | 产品英文名 | 库存量 | 仓库 | 库存SKU | 在途量 | 待发货量 | 入库时间 | 可用库存
+        if "库存SKU" in first and "仓库" in first:
+            # 印尼旧格式：产品中文名 | 产品英文名 | 库存量 | 仓库 | 库存SKU | 在途量 | 待发货量 | 入库时间 | 可用库存
             for d in parsed:
                 wh_code = _to_str(d.get("仓库")) or ""
                 result.append({
@@ -696,10 +755,35 @@ def read_shopee_inventory() -> List[Dict[str, Any]]:
                     "inbound_at": _to_datetime(d.get("入库时间")),
                     "raw_data": {k: _to_str(v) for k, v in d.items()},
                 })
-        else:
-            # 泰国/菲律宾/马来 格式：含 商家内部SKU/主商品名称/仓库名称/编码/总库存/可用库存 等
+        elif "库存SKU" in first:
+            # 印尼新格式的 .xls 已在上面按 sheet 处理；此分支兜底无仓库列的其他形态
             for d in parsed:
-                wh_code = _to_str(d.get("仓库名称/编码")) or ""
+                result.append({
+                    "warehouse": {
+                        "name": f"Shopee-{country}",
+                        "code": wh_type,
+                        "type": "overseas",
+                        "platform": "Shopee",
+                        "country": country,
+                        "warehouse_type": wh_type,
+                    },
+                    "sku": _to_str(d.get("库存SKU")),
+                    "name_cn": _to_str(d.get("产品中文名")),
+                    "name_en": None,
+                    "spec": None,
+                    "barcode": None,
+                    "stock_qty": _to_float(d.get("库存量")) or 0,
+                    "available_qty": _to_float(d.get("库存量")) or 0,
+                    "frozen_qty": 0,
+                    "outbound_qty": 0,
+                    "inbound_qty": 0,
+                    "inbound_at": _to_datetime(d.get("入库时间")),
+                    "raw_data": {k: _to_str(v) for k, v in d.items()},
+                })
+        else:
+            # 泰国/菲律宾/马来 格式：新版用「仓库代码」，旧版用「仓库名称/编码」
+            for d in parsed:
+                wh_code = _to_str(d.get("仓库代码") or d.get("仓库名称/编码")) or ""
                 result.append({
                     "warehouse": {
                         "name": f"Shopee-{country}-{wh_code}",
@@ -758,20 +842,19 @@ def _normalize_tiktok_sku(raw_sku: str, pid: str) -> str:
 
 def read_tiktok_inventory() -> List[Dict[str, Any]]:
     """
-    读取 Tiktok 泰国/马来库存文件（兼容新旧两版表头）。
+    读取 Tiktok 库存文件（泰国/马来 .xlsx 直放目录 + 印尼 .xls 放子目录）。
 
-    新版表头（2026-12 起，带库龄分档）：
-      统计时间 / 主商品ID / 商家内部SKU / 主商品名称 / 主商品规格 / 是否组合商品
-      / Barcode / 是否启用Barcode为入库商品标签 / 主商品主图链接 / 仓库反馈-包装尺寸(长宽高重)
-      / 仓库代码 / 库存类型 / 仓内总库存 / 平均库龄 / 总体积
-      / 0-30天 … 360天以上（8 个库龄档位）/ 创建人
-    特点：
-      - 仓库列改名为「仓库代码」（旧版是「仓库名称/编码」）
-      - 数量口径只有「仓内总库存」一个（旧版是 平台/自由/总库存 三套 × 可用/在途/占用）
-      - 新增 8 个库龄档位字段，前端据此走「库龄分档」详情视图（hasAgeBuckets 自动识别）
+    泰国/马来（base 目录，兼容新旧两版表头）：
+      新版表头（2026-12 起，带库龄分档）：
+        统计时间 / 主商品ID / 商家内部SKU / 主商品名称 / 主商品规格 / 是否组合商品
+        / Barcode / 是否启用Barcode为入库商品标签 / 主商品主图链接 / 仓库反馈-包装尺寸(长宽高重)
+        / 仓库代码 / 库存类型 / 仓内总库存 / 平均库龄 / 总体积
+        / 0-30天 … 360天以上（8 个库龄档位）/ 创建人
+      旧版表头：仓库名称/编码 / 库存类型 / 总库存/可用库存 …
 
-    旧版表头（仍兼容）：
-      仓库名称/编码 / 库存类型 / 总库存/可用库存 …
+    印尼（印尼/ 子目录，.xls 格式，极简三列）：
+      库存SKU | 库存量 | 入库时间
+      仓库名取文件名（去掉「库存.xls」后缀，如 三宝垄仓库库存.xls → 三宝垄仓库）
 
     业务键里的「库存类型」槽位（良品/非良品）两版一致，用于区分同 SKU 的不同库存性质。
     """
@@ -780,6 +863,7 @@ def read_tiktok_inventory() -> List[Dict[str, Any]]:
 
     country_map = {"泰国库存": "泰国", "马来库存": "马来西亚"}
 
+    # ---------- 1) base 目录：泰国/马来 .xlsx（兼容新旧两版表头）----------
     for fname in os.listdir(base) if os.path.isdir(base) else []:
         if not fname.endswith(".xlsx"):
             continue
@@ -832,6 +916,58 @@ def read_tiktok_inventory() -> List[Dict[str, Any]]:
                 "inbound_qty": 0,
                 "raw_data": raw,
             })
+
+    # ---------- 2) 子目录：印尼 .xls（极简三列格式，仓库名取文件名）----------
+    id_dir = os.path.join(base, "印尼")
+    if os.path.isdir(id_dir):
+        id_country = "印度尼西亚"
+        for fname in os.listdir(id_dir) if os.listdir(id_dir) else []:
+            if not fname.endswith(".xls"):
+                continue
+            file_path = os.path.join(id_dir, fname)
+            if fname.startswith("~$"):
+                continue
+            # 仓库名 = 平台+国家+文件名（去掉「库存.xls」后缀）：
+            # 三宝垄仓库库存.xls → Tiktok-印度尼西亚-三宝垄仓库
+            # 带前缀保证跨平台同名仓（Shopee 也有三宝垄仓库）业务键不相撞
+            sheet_wh = os.path.splitext(fname)[0]
+            if sheet_wh.endswith("库存"):
+                sheet_wh = sheet_wh[:-2]
+            wh_name = f"Tiktok-{id_country}-{sheet_wh}"
+            wh_type = os.path.splitext(fname)[0]
+            logger.info("读取 Tiktok 印尼: %s → 仓库名=%s", fname, wh_name)
+
+            rows = _read_excel(file_path)
+            parsed = _parse_rows(rows)
+            if not parsed:
+                continue
+
+            for d in parsed:
+                sku = _to_str(d.get("库存SKU")) or ""
+                stock = _to_float(d.get("库存量")) or 0
+                inbound_at = _to_datetime(d.get("入库时间"))
+                result.append({
+                    "warehouse": {
+                        "name": wh_name,
+                        "code": sheet_wh,
+                        "type": "overseas",
+                        "platform": "Tiktok",
+                        "country": id_country,
+                        "warehouse_type": wh_type,
+                    },
+                    "sku": sku,
+                    "name_cn": None,
+                    "name_en": None,
+                    "spec": None,
+                    "barcode": None,
+                    "stock_qty": stock,
+                    "available_qty": stock,
+                    "frozen_qty": 0,
+                    "outbound_qty": 0,
+                    "inbound_qty": 0,
+                    "inbound_at": inbound_at,
+                    "raw_data": {k: _to_str(v) for k, v in d.items()},
+                })
 
     logger.info("Tiktok 读取完成: %d 条", len(result))
     return result

@@ -31,7 +31,8 @@ from starlette.types import ASGIApp
 logger = logging.getLogger(__name__)
 
 # 需要排除的路径（不包装这些路径的响应）
-EXCLUDE_PATHS = {"/docs", "/redoc", "/openapi.json", "/docs/oauth2-redirect"}
+# /auth/token：Swagger Authorize 专用 OAuth2 端点，必须返回顶层 access_token（Swagger UI 不认信封格式）
+EXCLUDE_PATHS = {"/docs", "/redoc", "/openapi.json", "/docs/oauth2-redirect", "/auth/token"}
 
 
 class UnifiedResponseMiddleware(BaseHTTPMiddleware):

@@ -1,8 +1,9 @@
 """
 认证路由：注册 / 登录 / 修改密码
 """
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy.orm import Session
+from urllib.parse import parse_qs
 
 from app.database import get_db
 from app.schemas.user import UserRegister, UserLogin, ChangePassword
@@ -66,6 +67,41 @@ def login(user: UserLogin, db: Session = Depends(get_db)):
             "permissions": perm_codes,
         },
     }
+
+
+@router.post("/token", summary="OAuth2 登录（Swagger Authorize 专用）")
+async def login_for_swagger(request: Request, db: Session = Depends(get_db)):
+    """
+    OAuth2 表单登录端点，供 Swagger UI 的 Authorize 对话框使用。
+    - username：填登录邮箱（email）
+    - password：填密码
+    - 返回顶层 access_token（Swagger UI 只识别顶层 access_token 字段）
+    授权成功后 Swagger 会自动给所有接口附带 Bearer token。
+    （前端 JSON 登录走 /auth/login，与本端点互不影响）
+
+    手工解析 application/x-www-form-urlencoded 表单体，避免 OAuth2PasswordRequestForm
+    所需的 python-multipart 依赖（Swagger Authorize 不传文件，无需 multipart）。
+    """
+    body = await request.body()
+    try:
+        params = parse_qs(body.decode("utf-8"), keep_blank_values=True)
+    except UnicodeDecodeError:
+        raise HTTPException(status_code=400, detail="表单编码错误")
+    username = (params.get("username") or [""])[0]
+    password = (params.get("password") or [""])[0]
+
+    # username 字段承载登录邮箱
+    db_user = crud_user.authenticate_user(db, email=username, password=password)
+    if not db_user:
+        raise HTTPException(status_code=401, detail="邮箱或密码错误")
+
+    roles = crud_rbac.get_user_roles(db, db_user.id)
+    role_codes = [r.code for r in roles]
+
+    access_token = create_access_token(
+        data={"sub": db_user.email, "name": db_user.name, "roles": role_codes}
+    )
+    return {"access_token": access_token, "token_type": "bearer"}
 
 
 @router.post("/change-password", summary="修改密码")
