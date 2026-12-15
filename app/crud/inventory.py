@@ -86,11 +86,32 @@ def get_or_create_warehouse(db: Session, name: str, code: str = None,
 
 
 def get_warehouses(db: Session, wh_type: Optional[str] = None,
-                   allowed_platforms: Optional[List[str]] = None) -> List[Warehouse]:
-    """获取仓库列表。allowed_platforms: 平台白名单（None=不过滤；list=仅这些平台的仓库）"""
-    query = db.query(Warehouse)
-    if allowed_platforms is not None:
-        query = query.filter(Warehouse.platform.in_(allowed_platforms))
+                   allowed_platforms: Optional[List[str]] = None,
+                   scope: Optional[dict] = None) -> List[Warehouse]:
+    """
+    获取仓库列表。
+    allowed_platforms: 平台白名单（旧口径；scope 提供时优先）
+    scope: 两级数据范围（get_visible_scope 产出）：
+        platform IN platforms OR warehouse_id IN warehouse_ids
+        （下拉只展示用户可见平台的平台级仓库 + 子权限放行的具体仓库）
+    """
+    from sqlalchemy import or_, false as _sa_false
+    if scope is not None:
+        _plats = scope.get("platforms") or []
+        _wh_ids = scope.get("warehouse_ids") or []
+        query = db.query(Warehouse)
+        if not _plats and not _wh_ids:
+            return []  # 无任何权限 → 下拉为空
+        conds = []
+        if _plats:
+            conds.append(Warehouse.platform.in_(_plats))
+        if _wh_ids:
+            conds.append(Warehouse.id.in_(_wh_ids))
+        query = query.filter(or_(*conds))
+    else:
+        query = db.query(Warehouse)
+        if allowed_platforms is not None:
+            query = query.filter(Warehouse.platform.in_(allowed_platforms))
     if wh_type:
         query = query.filter(Warehouse.type == wh_type)
     return query.all()
@@ -235,25 +256,31 @@ def serialize_inventory(item: Inventory, include_raw_rows: bool = True) -> Dict:
 def get_inventory_page(db: Session, pageNo: int = 1, pageSize: int = 20,
                        sku: Optional[str] = None,
                        warehouse_id: Optional[int] = None,
+                       warehouse_ids: Optional[List[int]] = None,
                        wh_type: Optional[str] = None,
-                       platform: Optional[str] = None,
-                       country: Optional[str] = None,
-                       warehouse_type: Optional[str] = None,
-                       allowed_platforms: Optional[List[str]] = None,
-                       sort_by: Optional[str] = None,
-                       sort_order: Optional[str] = None,
-                       is_active: Optional[bool] = True,
-                       include_raw_rows: bool = False,
-                       ) -> Tuple[List[dict], int, float, int, int]:
+                       platform: Optional[List[str]] = None,
+                         country: Optional[List[str]] = None,
+                         warehouse_type: Optional[List[str]] = None,
+                         allowed_platforms: Optional[List[str]] = None,
+                         scope: Optional[dict] = None,
+                         sort_by: Optional[str] = None,
+                         sort_order: Optional[str] = None,
+                         is_active: Optional[bool] = True,
+                         include_raw_rows: bool = False,
+                         ) -> Tuple[List[dict], int, float, int, int]:
     """
     分页查询库存。
     sku: 模糊搜索 SKU 或中英文名称
-    warehouse_id: 按仓库筛选
+    warehouse_id: 按单仓库筛选（旧参数，保留兼容）
+    warehouse_ids: 按仓库 id 多选筛选（仓库 tag 选择器传参，IN 匹配）
     wh_type: 按仓库类型筛选（domestic/overseas）
-    platform: 按平台筛选（eBay/Shopee/Tiktok/亚马逊/澳霖金蝶云/ERP）
-    country: 按国家筛选
-    warehouse_type: 按数据来源文件名筛选（如 中邮英国/AU仓库/泰国 等）
-    allowed_platforms: 数据权限平台白名单（None=admin不过滤；list=仅这些平台，空list=无权限）
+    platform: 按平台多选筛选（列表，IN 匹配；不传=全部平台）
+    country: 按国家多选筛选（列表，IN 匹配）
+    warehouse_type: 按数据来源文件名多选筛选（列表，IN 匹配）
+    allowed_platforms: 数据权限平台白名单（旧口径，兼容旧调用；scope 提供时优先）
+    scope: 两级数据范围（get_visible_scope 产出）：
+        {platforms: [..], warehouse_ids: [..]}
+        过滤 = platform IN platforms OR warehouse_id IN warehouse_ids
     sort_by: 排序字段，支持 stock_qty（可用库存）/ inbound_at（入库时间）；其他值忽略，退回默认排序
     sort_order: 排序方向 asc / desc
     is_active: True=只看在架（默认）；False=只看已下架；None=两者都看
@@ -267,7 +294,7 @@ def get_inventory_page(db: Session, pageNo: int = 1, pageSize: int = 20,
     query = db.query(Inventory).options(joinedload(Inventory.warehouse))
 
     # join 条件（含数据权限白名单在内只 join 一次）
-    needs_join = wh_type or platform or country or warehouse_type or (allowed_platforms is not None)
+    needs_join = wh_type or platform or country or warehouse_type or (allowed_platforms is not None) or warehouse_ids
     if needs_join:
         query = query.join(Warehouse)
 
@@ -275,8 +302,24 @@ def get_inventory_page(db: Session, pageNo: int = 1, pageSize: int = 20,
     if is_active is not None:
         query = query.filter(Inventory.is_active.is_(bool(is_active)))
 
-    # 数据权限：平台白名单强制过滤（后端强制，前端传参只能叠加缩小不能扩大）
-    if allowed_platforms is not None:
+    # 数据权限（两级范围，get_visible_scope 产出）：
+    #   platform IN 平台级白名单 OR warehouse_id IN 子权限仓库集
+    # 后端强制，前端传参只能叠加缩小、不能扩大范围。
+    if scope is not None:
+        from sqlalchemy import or_, false as _sa_false
+        _plats = scope.get("platforms") or []
+        _wh_ids = scope.get("warehouse_ids") or []
+        if not _plats and not _wh_ids:
+            query = query.filter(_sa_false())  # 无任何平台/子权限 → 什么都看不到
+        else:
+            conds = []
+            if _plats:
+                conds.append(Warehouse.platform.in_(_plats))
+            if _wh_ids:
+                conds.append(Inventory.warehouse_id.in_(_wh_ids))
+            query = query.filter(or_(*conds))
+    elif allowed_platforms is not None:
+        # 旧口径：纯平台白名单
         query = query.filter(Warehouse.platform.in_(allowed_platforms))
 
     if sku:
@@ -287,14 +330,20 @@ def get_inventory_page(db: Session, pageNo: int = 1, pageSize: int = 20,
         )
     if warehouse_id:
         query = query.filter(Inventory.warehouse_id == warehouse_id)
+    if warehouse_ids:
+        # 仓库多选（IN 匹配）：仓库 tag 选择器传参
+        query = query.filter(Inventory.warehouse_id.in_(warehouse_ids))
     if wh_type:
         query = query.filter(Warehouse.type == wh_type)
     if platform:
-        query = query.filter(Warehouse.platform == platform)
+        # 平台多选（IN 匹配）；不传不过滤（全部平台）
+        query = query.filter(Warehouse.platform.in_(platform))
     if country:
-        query = query.filter(Warehouse.country == country)
+        # 国家多选（IN 匹配）；空列表/None 不生效，代表不筛选
+        query = query.filter(Warehouse.country.in_(country))
     if warehouse_type:
-        query = query.filter(Warehouse.warehouse_type == warehouse_type)
+        # 仓库类型多选（IN 匹配）
+        query = query.filter(Warehouse.warehouse_type.in_(warehouse_type))
 
     total = query.count()
     stock_sum = query.with_entities(func.coalesce(func.sum(Inventory.stock_qty), 0)).scalar()
@@ -390,12 +439,32 @@ def update_inventory_remark(db: Session, inventory_id: int, remark: Optional[str
 
 # ========== 汇总 ==========
 
-def get_inventory_summary(db: Session, allowed_platforms: Optional[List[str]] = None) -> dict:
+def get_inventory_summary(db: Session, allowed_platforms: Optional[List[str]] = None,
+                          scope: Optional[dict] = None) -> dict:
     """
     库存汇总统计。
-    allowed_platforms: 平台白名单（None=不过滤即 admin；list=仅统计这些平台，空list=全部为0）
+    allowed_platforms: 平台白名单（旧口径；scope 提供时优先）
+    scope: 两级数据范围（get_visible_scope 产出）：
+        {platforms: [..], warehouse_ids: [..]}
+        过滤 = platform IN platforms OR warehouse_id IN warehouse_ids
     """
-    platform_filter = Warehouse.platform.in_(allowed_platforms) if allowed_platforms is not None else None
+    from sqlalchemy import or_, false as _sa_false
+
+    if scope is not None:
+        _plats = scope.get("platforms") or []
+        _wh_ids = scope.get("warehouse_ids") or []
+        if not _plats and not _wh_ids:
+            scope_cond = _sa_false()  # 无任何权限 → 全部为 0
+        else:
+            conds = []
+            if _plats:
+                conds.append(Warehouse.platform.in_(_plats))
+            if _wh_ids:
+                conds.append(Inventory.warehouse_id.in_(_wh_ids))
+            scope_cond = or_(*conds)
+        platform_filter = scope_cond
+    else:
+        platform_filter = Warehouse.platform.in_(allowed_platforms) if allowed_platforms is not None else None
 
     def q(join_wh: bool = False):
         # 汇总只统计在架库存：已下架的行不该计入总量/总库存

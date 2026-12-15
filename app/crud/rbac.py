@@ -8,7 +8,9 @@ from typing import List, Optional
 from app.models.rbac import Role, Permission, UserRole, role_permissions
 from app.models.user import User
 from app.schemas.rbac import RoleCreate, PermissionCreate
-from app.core.permissions_catalog import platform_code_variants
+from app.core.permissions_catalog import (
+    platform_code_variants, normalize_platform, normalize_child, PLATFORM_CHILDREN,
+)
 
 
 # ========== 权限 CRUD ==========
@@ -292,4 +294,93 @@ def get_visible_platforms(db: Session, user_id: int) -> Optional[List[str]]:
                 if variant not in platforms:
                     platforms.append(variant)
     return platforms
+
+
+# ========== 数据范围（平台 + 子权限两级） ==========
+
+def get_visible_scope(db: Session, user_id: int) -> Optional[dict]:
+    """
+    解析用户可见数据范围（平台 + 子权限两级，库存数据隔离的完整口径）。
+
+    返回 None 表示不过滤（admin）；
+    否则返回 {"platforms": [平台编码...], "warehouse_ids": [仓库id...]}：
+      - platforms：整平台放行的平台编码集合（含历史编码归一变体）
+      - warehouse_ids：子权限（platform:亚马逊:中邮英国 这类）按目录匹配规则
+        解析出的具体仓库 id 集合
+    过滤语义（库存查询层强制）：
+      platform IN platforms OR warehouse_id IN warehouse_ids
+    前端传参只能与之取交集，无法越权扩大。
+
+    两段平台码（platform:亚马逊）的放行口径：
+      前端权限树非严格模式勾任一子级，平台父码都会级联入库（勾中邮德国 →
+      platform:亚马逊 必然在库），它是「级联父路径」而非「整平台授权」：
+        - 平台在目录里有子权限定义、且角色确实持有该平台的三段子码 →
+          两段码不放行整平台，该平台可见范围完全由子码解析出的仓库决定
+        - 平台无子权限定义（金蝶云类叶子平台），或角色只持两段码
+          （历史「整平台」授权形态，新版前端已保存不出这种状态）→
+          两段码视为整平台放行
+    「授权整个亚马逊」的表达 = 勾亚马逊平台节点（子码全部入库）→
+    后端按全部子码解析的仓库并集放行。
+    """
+    role_codes, perm_codes = get_user_permissions(db, user_id)
+    if "admin" in role_codes:
+        return None
+
+    # 第一遍：收集两段平台码与三段子码
+    plat_codes: List[str] = []
+    child_codes: List[tuple] = []  # (平台编码, 子权限编码)
+    for code in perm_codes:
+        if not code.startswith("platform:"):
+            continue
+        parts = code.split(":", 2)
+        if len(parts) == 2:
+            plat_codes.append(normalize_platform(parts[1]))
+        elif len(parts) == 3:
+            child_codes.append((normalize_platform(parts[1]), normalize_child(parts[1], parts[2])))
+
+    # 第二遍：两段码按「级联父码 or 整平台授权」分流
+    child_platforms = {plat for plat, _child in child_codes}
+    platforms: List[str] = []
+    for plat in plat_codes:
+        if PLATFORM_CHILDREN.get(plat) and plat in child_platforms:
+            continue  # 级联父码：目录有子权限且角色持有其子码 → 不放行整平台
+        for variant in platform_code_variants(plat):
+            if variant not in platforms:
+                platforms.append(variant)
+
+    if not platforms and not child_codes:
+        return {"platforms": [], "warehouse_ids": []}
+
+    # 子权限 → 按目录里的匹配规则解析出仓库 id 集合
+    from app.models.inventory import Warehouse
+    from sqlalchemy import or_
+    warehouse_ids: List[int] = []
+
+    for plat, child in child_codes:
+        rule = None
+        for c, _label, r in PLATFORM_CHILDREN.get(plat, []):
+            if c == child:
+                rule = r
+                break
+        if rule is None:
+            continue  # 目录里没有的子权限（历史残留）→ 不放行任何仓库
+        q = db.query(Warehouse)
+        # 规则匹配限定在本平台（含历史编码变体）范围内
+        plat_variants = platform_code_variants(plat)
+        q = q.filter(Warehouse.platform.in_(plat_variants))
+        wt = rule.get("warehouse_type") or []
+        ct = rule.get("country") or []
+        from sqlalchemy import or_
+        inner = []
+        if wt:
+            inner.append(Warehouse.warehouse_type.in_(wt))
+        if ct:
+            inner.append(Warehouse.country.in_(ct))
+        if inner:
+            q = q.filter(or_(*inner))
+        for wh in q.all():
+            if wh.id not in warehouse_ids:
+                warehouse_ids.append(wh.id)
+
+    return {"platforms": platforms, "warehouse_ids": warehouse_ids}
 

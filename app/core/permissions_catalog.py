@@ -14,7 +14,8 @@
 子权限 → 仓库的映射规则（match）：
   warehouse_type: [..]  按 warehouse.warehouse_type（数据来源文件名）匹配
   country: [..]         按 warehouse.country 匹配
-两者是「或」关系；同一个平台下允许不同子权限用不同口径（eBay 用国家、亚马逊用文件名）。
+  platform: [..]        按 warehouse.platform 匹配（子权限规则里的兜底口径，如 eBay 国家匹配需配合 platform 限定）
+规则内多口径是「或」关系，同时叠加所属平台的限定；同一个平台下允许不同子权限用不同口径。
 """
 from typing import Dict, List, Optional, Tuple
 
@@ -43,6 +44,20 @@ PLATFORM_CODE_ALIASES: Dict[str, str] = {
     "欧洲速派捷": "亚马逊",
 }
 
+# 子权限编码改名映射：老编码 → 当前编码。
+# 速派捷德国（用户口径）旧的子权限编码是「派速捷德国」（与 warehouse_type 同名），
+# catalog 统一改为「速派捷德国」后，老角色手里的 platform:亚马逊:派速捷德国
+# 靠这里归一，不用重新授权。
+CHILD_CODE_ALIASES: Dict[str, Dict[str, str]] = {
+    "亚马逊": {"派速捷德国": "速派捷德国"},
+}
+
+
+def normalize_child(platform: str, child: str) -> str:
+    """子权限编码归一（老编码 → 当前编码）"""
+    return CHILD_CODE_ALIASES.get(platform, {}).get(child, child)
+
+
 # 子权限清单：平台编码 → [(子权限编码, 展示名, 仓库匹配规则)]
 PLATFORM_CHILDREN: Dict[str, List[Tuple[str, str, Dict[str, List[str]]]]] = {
     # 国内仓两家公司各自一套金蝶云账，按 warehouse_type（数据来源文件名）区分
@@ -52,29 +67,34 @@ PLATFORM_CHILDREN: Dict[str, List[Tuple[str, str, Dict[str, List[str]]]]] = {
     "捷顺金蝶云": [
         ("捷顺金蝶云库存", "捷顺（旅游制品）", {"warehouse_type": ["捷顺金蝶云"]}),
     ],
+    # 亚马逊：中邮英国/中邮德国/VC海外仓德国站/字米美国/字米前置转运仓美国/速派捷德国
+    # （速派捷德国已并回亚马逊平台，仓库名义上属「派速捷德国」仓库类型；
+    #  子权限展示名用用户口径「速派捷德国」，匹配仍按 warehouse_type=派速捷德国）
     "亚马逊": [
         ("中邮英国", "中邮英国", {"warehouse_type": ["中邮英国"]}),
         ("中邮德国", "中邮德国", {"warehouse_type": ["中邮德国"]}),
         ("VC海外仓德国站", "VC海外仓德国站", {"warehouse_type": ["VC海外仓德国站"]}),
         ("字米美国", "字米美国", {"warehouse_type": ["字米美国"]}),
         ("字米前置转运仓美国", "字米前置转运仓美国", {"warehouse_type": ["字米前置转运仓美国"]}),
-        # 派速捷德国（海外仓/亚马逊/派速捷德国.xls）已并回亚马逊平台
-        ("派速捷德国", "派速捷德国", {"warehouse_type": ["派速捷德国"]}),
+        ("速派捷德国", "速派捷德国", {"warehouse_type": ["派速捷德国"]}),  # noqa 用户口径「速派捷德国」，仓库类型仍是 派速捷德国
     ],
+    # eBay：仓库维度按国家拆分（AU仓库 / UK仓库）
     "eBay": [
-        # eBay 文件的 warehouse_type 是「AU仓库 / UK仓库」，子权限按国家表述
         ("澳大利亚-AU", "澳大利亚-AU", {"country": ["AU"]}),
         ("英国-UK", "英国-UK", {"country": ["UK"]}),
     ],
+    # Shopee & Lazada：按国家拆分（子权限编码用国家名，印尼按国家=印度尼西亚匹配）
     "Shopee": [
         ("菲律宾", "菲律宾", {"country": ["菲律宾"]}),
         ("马来西亚", "马来西亚", {"country": ["马来西亚"]}),
         ("泰国", "泰国", {"country": ["泰国"]}),
         ("印尼", "印尼", {"country": ["印度尼西亚"]}),
     ],
+    # Tiktok：按国家拆分
     "Tiktok": [
         ("马来西亚", "马来西亚", {"country": ["马来西亚"]}),
         ("泰国", "泰国", {"country": ["泰国"]}),
+        ("印尼", "印尼", {"country": ["印度尼西亚"]}),
     ],
 }
 

@@ -11,7 +11,7 @@ import json
 import logging
 from datetime import datetime
 from io import BytesIO
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple, Union
 
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
@@ -101,11 +101,12 @@ def export_inventory_xlsx(
     scope: str,
     columns: List[Tuple[str, str]],
     sheet_title: str,
-    allowed_platforms: Optional[List[str]],
+    allowed_platforms: Optional[Union[List[str], dict]],
     sku: Optional[str] = None,
-    platform: Optional[str] = None,
-    country: Optional[str] = None,
-    warehouse_type: Optional[str] = None,
+    platform: Optional[List[str]] = None,
+    country: Optional[List[str]] = None,
+    warehouse_type: Optional[List[str]] = None,
+    warehouse_ids: Optional[List[int]] = None,
     mode: str = "filtered",
     filters_desc: Optional[Dict] = None,
     sort_by: Optional[str] = None,
@@ -115,21 +116,31 @@ def export_inventory_xlsx(
     生成库存导出文件。
 
     scope: domestic / overseas（同时作为 get_inventory_page 的 wh_type）
+    allowed_platforms: 两种口径：
+        - 旧口径 list[str]：平台白名单
+        - 新口径 dict（get_visible_scope 产出）：{platforms: [..], warehouse_ids: [..]}
+          （路由层已改为传 scope 结构，两处 get_inventory_page 都会透传）
+    country / warehouse_type: 多选列表（与页面查询接口同口径，IN 匹配）
     mode:  all=全量（忽略筛选）/ filtered=按页面当前筛选
     sort_by / sort_order: 与页面当前排序一致，保证导出的行序和屏幕上看到的一致
     返回 (文件字节流, 导出行数)
     """
+    # 新口径 dict → 转成 get_inventory_page 的 scope 参数
+    perm_scope = allowed_platforms if isinstance(allowed_platforms, dict) else None
+    plat_list = allowed_platforms if isinstance(allowed_platforms, list) else None
+
     use_filters = mode != "all"
     sku_f = sku if use_filters else None
     platform_f = platform if use_filters else None
     country_f = country if use_filters else None
     wt_f = warehouse_type if use_filters else None
+    wh_ids_f = warehouse_ids if use_filters else None
 
     # 先按当前条件取总数，判断是否超上限（count 很轻，不需要把所有行读出来）
     _, total, _, _, _ = crud_inventory.get_inventory_page(
         db, pageNo=1, pageSize=1, sku=sku_f,
         wh_type=scope, platform=platform_f, country=country_f,
-        warehouse_type=wt_f, allowed_platforms=allowed_platforms,
+        warehouse_type=wt_f, warehouse_ids=wh_ids_f, scope=perm_scope, allowed_platforms=plat_list,
     )
     if total > MAX_EXPORT_ROWS:
         raise ValueError(f"本次导出 {total} 行，超过单次上限 {MAX_EXPORT_ROWS} 行，请先缩小筛选范围")
@@ -162,7 +173,7 @@ def export_inventory_xlsx(
         items, _, _, _, _ = crud_inventory.get_inventory_page(
             db, pageNo=page_no, pageSize=CHUNK_SIZE, sku=sku_f,
             wh_type=scope, platform=platform_f, country=country_f,
-            warehouse_type=wt_f, allowed_platforms=allowed_platforms,
+            warehouse_type=wt_f, warehouse_ids=wh_ids_f, scope=perm_scope, allowed_platforms=plat_list,
             sort_by=sort_by, sort_order=sort_order,
         )
         if not items:

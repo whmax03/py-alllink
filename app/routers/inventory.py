@@ -5,7 +5,7 @@
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session, joinedload
-from typing import Dict, Optional
+from typing import Dict, List, Optional
 from datetime import datetime
 from urllib.parse import quote
 import json
@@ -412,12 +412,12 @@ def list_inventory(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """分页查询库存，返回 list + total + totalStock + warehouseCount + totalSkuNum（按角色平台权限过滤）"""
-    allowed = crud_rbac.get_visible_platforms(db, current_user.id)
+    """分页查询库存，返回 list + total + totalStock + warehouseCount + totalSkuNum（按角色平台+子权限两级过滤）"""
+    scope = crud_rbac.get_visible_scope(db, current_user.id)
     items, total, stock_sum, wh_count, sku_num = crud_inventory.get_inventory_page(
         db, pageNo=pageNo, pageSize=pageSize, sku=sku,
         warehouse_id=warehouse_id, wh_type=wh_type,
-        allowed_platforms=allowed,
+        scope=scope,
     )
     return {
         "list": items,
@@ -435,9 +435,10 @@ def list_domestic(
     pageNo: int = Query(1, ge=1),
     pageSize: int = Query(20, ge=1, le=500),
     sku: Optional[str] = Query(None, description="模糊搜索SKU或名称"),
-    platform: Optional[str] = Query(None, description="按平台筛选: 澳霖金蝶云/澳霖"),
-    country: Optional[str] = Query(None, description="按国家筛选"),
-    warehouse_type: Optional[str] = Query(None, description="按数据来源文件名筛选"),
+    platform: Optional[List[str]] = Query(None, description="按平台多选筛选（可重复传参）"),
+    country: Optional[List[str]] = Query(None, description="按国家多选筛选（可重复传参）"),
+    warehouse_type: Optional[List[str]] = Query(None, description="按数据来源文件名多选筛选（可重复传参）"),
+    warehouse_ids: Optional[List[int]] = Query(None, description="按仓库 id 多选筛选（可重复传参）"),
     sort_by: Optional[str] = Query(None, description="排序字段，支持 stock_qty / inbound_at"),
     sort_order: Optional[str] = Query(None, description="排序方向: asc/desc"),
     include_inactive: bool = Query(False, description="是否包含已下架库存（默认只看在架）"),
@@ -446,19 +447,20 @@ def list_domestic(
 ):
     """
     分页查询国内仓库存，支持以下筛选方式（可组合）：
-    - platform: 按平台筛选（澳霖金蝶云/澳霖）
-    - country: 按国家筛选
-    - warehouse_type: 按数据来源文件名筛选
+    - platform: 按平台多选筛选（platform=澳霖金蝶云&platform=捷顺金蝶云，IN 匹配；不传=全部平台）
+    - country: 按国家多选筛选（country=泰国&country=马来西亚，IN 匹配）
+    - warehouse_type: 按数据来源文件名多选筛选
+    - warehouse_ids: 按仓库 id 多选筛选（仓库 tag 选择器传参）
     - sku: 模糊搜索SKU或名称
     - sort_by + sort_order: 排序（如 stock_qty + asc 按可用库存升序）
     - include_inactive: 是否把「已下架」的行也查出来（默认不含）
-    返回数据按当前用户角色平台权限强制过滤。
+    返回数据按当前用户角色平台+子权限两级强制过滤。
     """
-    allowed = crud_rbac.get_visible_platforms(db, current_user.id)
+    scope = crud_rbac.get_visible_scope(db, current_user.id)
     items, total, stock_sum, wh_count, sku_num = crud_inventory.get_inventory_page(
         db, pageNo=pageNo, pageSize=pageSize, sku=sku,
         wh_type="domestic", platform=platform, country=country,
-        warehouse_type=warehouse_type, allowed_platforms=allowed,
+        warehouse_type=warehouse_type, warehouse_ids=warehouse_ids, scope=scope,
         sort_by=sort_by, sort_order=sort_order,
         is_active=None if include_inactive else True,
     )
@@ -472,9 +474,10 @@ def list_overseas(
     pageNo: int = Query(1, ge=1),
     pageSize: int = Query(20, ge=1, le=500),
     sku: Optional[str] = Query(None, description="模糊搜索SKU或名称"),
-    platform: Optional[str] = Query(None, description="按平台筛选: eBay/Shopee/Tiktok/亚马逊"),
-    country: Optional[str] = Query(None, description="按国家筛选: 泰国/马来西亚/英国 等"),
-    warehouse_type: Optional[str] = Query(None, description="按数据来源文件名筛选: 中邮英国/AU仓库/泰国 等"),
+    platform: Optional[List[str]] = Query(None, description="按平台多选筛选（可重复传参）"),
+    country: Optional[List[str]] = Query(None, description="按国家多选筛选（可重复传参）"),
+    warehouse_type: Optional[List[str]] = Query(None, description="按数据来源文件名多选筛选（可重复传参）"),
+    warehouse_ids: Optional[List[int]] = Query(None, description="按仓库 id 多选筛选（可重复传参）"),
     sort_by: Optional[str] = Query(None, description="排序字段，支持 stock_qty / inbound_at"),
     sort_order: Optional[str] = Query(None, description="排序方向: asc/desc"),
     include_inactive: bool = Query(False, description="是否包含已下架库存（默认只看在架）"),
@@ -483,18 +486,20 @@ def list_overseas(
 ):
     """
     分页查询海外仓库存，支持以下筛选方式（可组合）：
-    - platform + country: 按平台和国家组合筛选
-    - warehouse_type: 按数据来源文件名筛选（如 "中邮英国" 对应 海外仓/亚马逊/中邮英国.xlsx）
+    - platform: 按平台多选筛选（不传=全部平台；与 country 组合为 IN 匹配）
+    - country: 按国家多选筛选（country=泰国&country=马来西亚）
+    - warehouse_type: 按数据来源文件名多选筛选（如 "中邮英国" 对应 海外仓/亚马逊/中邮英国.xlsx）
+    - warehouse_ids: 按仓库 id 多选筛选（仓库 tag 选择器传参）
     - sku: 模糊搜索SKU或名称
     - sort_by + sort_order: 排序（如 stock_qty + desc 按可用库存降序）
     - include_inactive: 是否把「已下架」的行也查出来（默认不含）
-    返回数据按当前用户角色平台权限强制过滤。
+    返回数据按当前用户角色平台+子权限两级强制过滤。
     """
-    allowed = crud_rbac.get_visible_platforms(db, current_user.id)
+    scope = crud_rbac.get_visible_scope(db, current_user.id)
     items, total, stock_sum, wh_count, sku_num = crud_inventory.get_inventory_page(
         db, pageNo=pageNo, pageSize=pageSize, sku=sku,
         wh_type="overseas", platform=platform, country=country,
-        warehouse_type=warehouse_type, allowed_platforms=allowed,
+        warehouse_type=warehouse_type, warehouse_ids=warehouse_ids, scope=scope,
         sort_by=sort_by, sort_order=sort_order,
         is_active=None if include_inactive else True,
     )
@@ -534,11 +539,13 @@ def inventory_detail(
     if not inv:
         raise HTTPException(status_code=404, detail="库存记录不存在")
 
-    # 数据权限：与列表同源校验，防止靠猜 id 越权查看其他平台数据
-    allowed = crud_rbac.get_visible_platforms(db, current_user.id)
-    if allowed is not None:
+    # 数据权限：与列表同源校验（平台+子权限两级），防止靠猜 id 越权查看其他平台数据
+    scope = crud_rbac.get_visible_scope(db, current_user.id)
+    if scope is not None:
+        plats = scope.get("platforms") or []
+        wh_ids = set(scope.get("warehouse_ids") or [])
         platform = inv.warehouse.platform if inv.warehouse else None
-        if platform not in allowed:
+        if platform not in plats and inv.warehouse_id not in wh_ids:
             raise HTTPException(status_code=403, detail="无权查看该库存")
 
     raw = {}
@@ -624,13 +631,13 @@ def _export_filename(scope: str, mode: str) -> str:
 def _build_export(scope: str, params: dict, db: Session, current_user: User):
     """
     导出的公共流程：权限校验 → 生成 xlsx → 写审计日志 → 返回文件流。
-    平台数据权限与页面查询同源（get_visible_platforms），无法通过前端传参越权。
+    平台数据权限与页面查询同源（get_visible_scope），无法通过前端传参越权。
     """
     mode = params.get("mode") or "filtered"
     if mode not in ("all", "filtered"):
         raise HTTPException(status_code=400, detail="mode 仅支持 all（全量）或 filtered（按筛选）")
 
-    allowed = crud_rbac.get_visible_platforms(db, current_user.id)
+    scope_filter = crud_rbac.get_visible_scope(db, current_user.id)
 
     # 先探一次是否有数据：空结果直接拒绝，避免用户只下到一个空表头文件
     _, total, _, _, _ = crud_inventory.get_inventory_page(
@@ -640,7 +647,8 @@ def _build_export(scope: str, params: dict, db: Session, current_user: User):
         platform=params.get("platform") if mode != "all" else None,
         country=params.get("country") if mode != "all" else None,
         warehouse_type=params.get("warehouse_type") if mode != "all" else None,
-        allowed_platforms=allowed,
+        warehouse_ids=params.get("warehouse_ids") if mode != "all" else None,
+        scope=scope_filter,
     )
     if total == 0:
         raise HTTPException(status_code=400, detail="当前条件下没有可导出的数据")
@@ -652,18 +660,22 @@ def _build_export(scope: str, params: dict, db: Session, current_user: User):
             "platform": params.get("platform"),
             "country": params.get("country"),
             "warehouse_type": params.get("warehouse_type"),
+            "warehouse_ids": params.get("warehouse_ids"),
         }.items() if v
     }
 
     columns = crud_inventory.DOMESTIC_EXPORT_COLUMNS if scope == "domestic" \
         else crud_inventory.OVERSEAS_EXPORT_COLUMNS
-    # eBay 专属列（库龄 / 库龄段内最大库龄）：只在该平台导出时追加，与页面表格一致
-    if scope == "overseas" and params.get("platform") == "eBay":
+    # 平台筛选现在是多选列表；不传 = 全部平台
+    _platforms = params.get("platform") or []
+    # eBay 专属列（库龄 / 库龄段内最大库龄）：只在筛选含 eBay 平台时追加，
+    # 非 eBay 行没有对应源表字段，留空即可；与页面表格口径一致
+    if scope == "overseas" and "eBay" in _platforms:
         columns = list(columns) + list(crud_inventory.EBAY_EXTRA_EXPORT_COLUMNS)
     # 派速捷德国专属列（库龄天数 / 库龄分布）：派速捷德国已并回亚马逊平台，
-    # 所以判定条件是「亚马逊 + warehouse_type=派速捷德国」而不是平台名
-    if scope == "overseas" and params.get("platform") == "亚马逊" \
-            and params.get("warehouse_type") == "派速捷德国":
+    # 所以判定条件是「筛选含亚马逊 + warehouse_type 含派速捷德国」而不是平台名
+    if scope == "overseas" and "亚马逊" in _platforms \
+            and "派速捷德国" in (params.get("warehouse_type") or []):
         columns = list(columns) + list(crud_inventory.EUROPE_SPEEDY_EXTRA_EXPORT_COLUMNS)
 
     try:
@@ -672,11 +684,12 @@ def _build_export(scope: str, params: dict, db: Session, current_user: User):
             scope=scope,
             columns=columns,
             sheet_title="国内仓" if scope == "domestic" else "海外仓",
-            allowed_platforms=allowed,
+            allowed_platforms=scope_filter,
             sku=params.get("sku"),
             platform=params.get("platform"),
             country=params.get("country"),
             warehouse_type=params.get("warehouse_type"),
+            warehouse_ids=params.get("warehouse_ids"),
             mode=mode,
             filters_desc=filters_desc,
             sort_by=params.get("sort_by"),
@@ -711,9 +724,10 @@ def _build_export(scope: str, params: dict, db: Session, current_user: User):
 def export_domestic(
     mode: str = Query("filtered", description="all=全量 / filtered=按筛选"),
     sku: Optional[str] = Query(None, description="模糊搜索SKU或名称"),
-    platform: Optional[str] = Query(None, description="按平台筛选: 澳霖金蝶云/澳霖"),
-    country: Optional[str] = Query(None, description="按国家筛选"),
-    warehouse_type: Optional[str] = Query(None, description="按数据来源文件名筛选"),
+    platform: Optional[List[str]] = Query(None, description="按平台多选筛选（可重复传参）"),
+    country: Optional[List[str]] = Query(None, description="按国家多选筛选（可重复传参）"),
+    warehouse_type: Optional[List[str]] = Query(None, description="按数据来源文件名多选筛选（可重复传参）"),
+    warehouse_ids: Optional[List[int]] = Query(None, description="按仓库 id 多选筛选（可重复传参）"),
     sort_by: Optional[str] = Query(None, description="排序字段，目前支持 stock_qty"),
     sort_order: Optional[str] = Query(None, description="排序方向: asc/desc"),
     db: Session = Depends(get_db),
@@ -722,12 +736,13 @@ def export_domestic(
     """
     导出国内仓库存为 Excel。需要 export:domestic 权限（与海外仓导出分开控制）。
     - mode=all 时忽略全部筛选条件，导出该用户数据权限内的全部国内仓库存
-    - mode=filtered 时按传入的筛选条件导出（与页面查询参数一致）
+    - mode=filtered 时按传入的筛选条件导出（与页面查询参数一致，platform 多选）
     - sort_by/sort_order 与页面当前排序保持一致
     """
     return _build_export("domestic", {
         "mode": mode, "sku": sku, "platform": platform,
         "country": country, "warehouse_type": warehouse_type,
+        "warehouse_ids": warehouse_ids,
         "sort_by": sort_by, "sort_order": sort_order,
     }, db, current_user)
 
@@ -736,9 +751,10 @@ def export_domestic(
 def export_overseas(
     mode: str = Query("filtered", description="all=全量 / filtered=按筛选"),
     sku: Optional[str] = Query(None, description="模糊搜索SKU或名称"),
-    platform: Optional[str] = Query(None, description="按平台筛选: eBay/Shopee/Tiktok/亚马逊"),
-    country: Optional[str] = Query(None, description="按国家筛选"),
-    warehouse_type: Optional[str] = Query(None, description="按数据来源文件名筛选"),
+    platform: Optional[List[str]] = Query(None, description="按平台多选筛选（可重复传参）"),
+    country: Optional[List[str]] = Query(None, description="按国家多选筛选（可重复传参）"),
+    warehouse_type: Optional[List[str]] = Query(None, description="按数据来源文件名多选筛选（可重复传参）"),
+    warehouse_ids: Optional[List[int]] = Query(None, description="按仓库 id 多选筛选（可重复传参）"),
     sort_by: Optional[str] = Query(None, description="排序字段，目前支持 stock_qty"),
     sort_order: Optional[str] = Query(None, description="排序方向: asc/desc"),
     db: Session = Depends(get_db),
@@ -746,11 +762,12 @@ def export_overseas(
 ):
     """
     导出海外仓库存为 Excel。需要 export:overseas 权限（与国内仓导出分开控制）。
-    参数口径与 /inventory/overseas 查询完全一致，含排序。
+    参数口径与 /inventory/overseas 查询完全一致，含 platform 多选与 warehouse_ids。
     """
     return _build_export("overseas", {
         "mode": mode, "sku": sku, "platform": platform,
         "country": country, "warehouse_type": warehouse_type,
+        "warehouse_ids": warehouse_ids,
         "sort_by": sort_by, "sort_order": sort_order,
     }, db, current_user)
 
@@ -763,9 +780,25 @@ def list_warehouses(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """获取仓库列表（按当前用户平台权限过滤，仅返回可见平台的仓库）"""
-    allowed = crud_rbac.get_visible_platforms(db, current_user.id)
-    return crud_inventory.get_warehouses(db, wh_type=wh_type, allowed_platforms=allowed)
+    """
+    获取仓库列表（按当前用户平台+子权限两级过滤，仅返回可见平台与被放行的仓库）。
+    返回白名单字段 dict（id/name/code/platform/country/warehouse_type），避免 ORM 对象
+    经信封中间件序列化成不可控结构。
+    """
+    scope = crud_rbac.get_visible_scope(db, current_user.id)
+    whs = crud_inventory.get_warehouses(db, wh_type=wh_type, scope=scope)
+    return [
+        {
+            "id": w.id,
+            "name": w.name,
+            "code": w.code,
+            "type": w.type,
+            "platform": w.platform,
+            "country": w.country,
+            "warehouse_type": w.warehouse_type,
+        }
+        for w in whs
+    ]
 
 
 # ========== 商品列表 ==========
@@ -788,6 +821,6 @@ def inventory_summary(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    """库存汇总：总条数、总库存、仓库数、商品数、国内/海外分别多少（按角色平台权限过滤）"""
-    allowed = crud_rbac.get_visible_platforms(db, current_user.id)
-    return crud_inventory.get_inventory_summary(db, allowed_platforms=allowed)
+    """库存汇总：总条数、总库存、仓库数、商品数、国内/海外分别多少（按角色平台+子权限两级过滤）"""
+    scope = crud_rbac.get_visible_scope(db, current_user.id)
+    return crud_inventory.get_inventory_summary(db, scope=scope)

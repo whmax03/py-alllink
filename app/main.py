@@ -42,8 +42,10 @@ def init_default_data():
 
         # 创建默认权限（如果不存在）
         # 权限树结构（前端按菜单树展示）：
-        #   库存管理：页面 + 国内仓Tab/海外仓Tab + 各平台
+        #   库存管理：页面 + 国内仓Tab/海外仓Tab + 各平台（含子权限）
         #   基础管理：账号管理(新增/重置密码/删除) + 权限管理(页面)
+        from app.core.permissions_catalog import default_permissions as catalog_platform_permissions
+
         default_permissions = [
             # 页面权限
             {"name": "库存管理页面", "code": "page:inventory", "type": "page"},
@@ -51,13 +53,8 @@ def init_default_data():
             {"name": "海外仓Tab", "code": "tab:overseas", "type": "tab"},
             {"name": "转运库存Tab", "code": "tab:transit", "type": "tab"},
             {"name": "转运明细Tab", "code": "tab:transit_detail", "type": "tab"},
-            # 平台权限（挂在库存管理树下）
-            {"name": "澳霖金蝶云平台", "code": "platform:澳霖金蝶云", "type": "platform"},
-            {"name": "捷顺金蝶云平台", "code": "platform:捷顺金蝶云", "type": "platform"},
-            {"name": "亚马逊平台", "code": "platform:亚马逊", "type": "platform"},
-            {"name": "eBay平台", "code": "platform:eBay", "type": "platform"},
-            {"name": "Shopee平台", "code": "platform:Shopee", "type": "platform"},
-            {"name": "Tiktok平台", "code": "platform:Tiktok", "type": "platform"},
+            # 平台权限（含子权限，全部来自权限目录 catalog）
+            *catalog_platform_permissions(),
             # 导出权限（按仓独立控制：勾哪个仓的导出，才看得到/调得动该仓的导出）
             {"name": "国内仓导出", "code": "export:domestic", "type": "action"},
             {"name": "海外仓导出", "code": "export:overseas", "type": "action"},
@@ -80,7 +77,11 @@ def init_default_data():
                     name=p["name"],
                     code=p["code"],
                     type=p["type"],
+                    description=p.get("description"),
                 ))
+            elif existing.name != p["name"]:
+                # 展示名变更（如 Shopee → Shopee & Lazada、派速捷 → 速派捷）同步刷新
+                existing.name = p["name"]
         db.commit()
 
     finally:
