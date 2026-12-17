@@ -400,6 +400,31 @@ def update_remark(
     return {"inventory_id": inv.id, "remark": inv.remark}
 
 
+@router.put("/owner", summary="更新库存责任人")
+def update_owner(
+    data: dict,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_permission("data:import")),
+):
+    """
+    更新单条库存责任人：{inventory_id: int, owner: str}（清空传空串或 null）。
+    多人用 + 连接，前端弹窗支持新增/删除/修改；重新导入时按 仓库+SKU 相同自动保留，
+    但 Excel 责任人映射刷新（/owner-map/refresh）会按映射覆盖。
+    """
+    inventory_id = data.get("inventory_id")
+    if not isinstance(inventory_id, int):
+        raise HTTPException(status_code=400, detail="inventory_id 必填且为整数")
+    owner = data.get("owner")
+    if owner is not None and not isinstance(owner, str):
+        raise HTTPException(status_code=400, detail="owner 必须为字符串")
+    if owner is not None and len(owner) > 500:
+        raise HTTPException(status_code=400, detail="责任人最长 500 字符")
+    inv = crud_inventory.update_inventory_owner(db, inventory_id, owner)
+    if not inv:
+        raise HTTPException(status_code=404, detail="库存记录不存在")
+    return {"inventory_id": inv.id, "owner": inv.owner}
+
+
 # ========== 查询接口 ==========
 
 @router.get("/list", summary="分页查询库存")

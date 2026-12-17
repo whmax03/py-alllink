@@ -437,6 +437,22 @@ def update_inventory_remark(db: Session, inventory_id: int, remark: Optional[str
     return inv
 
 
+def update_inventory_owner(db: Session, inventory_id: int, owner: Optional[str]) -> Optional[Inventory]:
+    """
+    更新单条库存责任人（清空传 None 或空串）。返回 None 表示记录不存在。
+    多人用 + 连接（与 Excel 回填口径一致），长度上限 500 字符与模型列一致。
+    """
+    inv = db.query(Inventory).filter(Inventory.id == inventory_id).first()
+    if not inv:
+        return None
+    # 去掉各段首尾空白，同时清理空段（如 "张三+"、"++张三"）
+    parts = [p.strip() for p in (owner or "").replace("、", "+").replace("，", "+").split("+")]
+    cleaned = "+".join([p for p in parts if p])[:500] or None
+    inv.owner = cleaned
+    db.commit()
+    return inv
+
+
 # ========== 汇总 ==========
 
 def get_inventory_summary(db: Session, allowed_platforms: Optional[List[str]] = None,
