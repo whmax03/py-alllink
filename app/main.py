@@ -32,13 +32,8 @@ def init_default_data():
             db.commit()
             db.refresh(admin)
 
-        # 创建 viewer 角色
-        viewer = db.query(Role).filter(Role.code == "viewer").first()
-        if not viewer:
-            viewer = Role(name="查看者", code="viewer", description="只读用户")
-            db.add(viewer)
-            db.commit()
-            db.refresh(viewer)
+        # viewer 角色不再种子：查看者可在角色管理里删除，删除后重启服务不应复活。
+        # （此前每次启动都会按 code=viewer 查不到就重建，导致删了又出现）
 
         # 创建默认权限（如果不存在）
         # 权限树结构（前端按菜单树展示）：
@@ -65,9 +60,9 @@ def init_default_data():
             {"name": "删除账号权限", "code": "action:users:delete", "type": "action"},
             # 基础管理树：权限管理
             {"name": "权限管理页面", "code": "page:rbac", "type": "page"},
-            # 数据权限（通用导入导出，暂不在树上展示）
+            # 数据权限：导出权限已按仓拆成 export:domestic / export:overseas，无接口使用 data:export，不再种子。
+            # data:import 保留（/inventory/import-* 接口仍校验它，但导入只能后端手动执行，不放进权限树）。
             {"name": "导入数据权限", "code": "data:import", "type": "data"},
-            {"name": "导出数据权限", "code": "data:export", "type": "data"},
         ]
 
         for p in default_permissions:
@@ -110,6 +105,11 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# 注册限流中间件（轻量内存固定窗口；放在 CORS 之后、统一响应封装之前）
+# 规则见 app/core/rate_limit.py 的 DEFAULT_RULES：登录/改密/导出/导入等高频高危接口单独限流
+from app.core.rate_limit import RateLimitMiddleware
+app.add_middleware(RateLimitMiddleware)
 
 # 注册全局统一响应中间件
 app.add_middleware(UnifiedResponseMiddleware)

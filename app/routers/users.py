@@ -24,7 +24,8 @@ def create_user(
     db: Session = Depends(get_db),
     _admin: User = Depends(require_role("admin")),
 ):
-    """新增账号：姓名 + 邮箱 + 密码。邮箱不能重复；新账号默认无角色，需在 RBAC 中分配。"""
+    """新增账号：姓名 + 邮箱 + 密码。邮箱不能重复；新账号默认无角色，需在 RBAC 中分配。
+    返回中会把用户传入的明文密码作为 initial_password 回显，便于 admin 复制告知用户。"""
     try:
         db_user = crud_user.register_user(db=db, user_data=user)
     except ValueError as e:
@@ -33,6 +34,7 @@ def create_user(
         "id": db_user.id,
         "name": db_user.name,
         "email": db_user.email,
+        "initial_password": user.password,
     }
 
 
@@ -95,7 +97,10 @@ def reset_password(
     db: Session = Depends(get_db),
     _admin: User = Depends(require_role("admin")),
 ):
-    """管理员重置指定账号密码（无需旧密码）。"""
+    """管理员重置指定账号密码（无需旧密码）。admin 角色账号禁止修改密码。"""
+    target_roles = crud_rbac.get_user_roles(db, user_id)
+    if any(r.code == "admin" for r in target_roles):
+        raise HTTPException(status_code=400, detail="admin 账号不支持修改密码")
     try:
         crud_user.reset_password(db, user_id, data.new_password)
     except ValueError as e:

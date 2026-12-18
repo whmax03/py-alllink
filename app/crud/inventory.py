@@ -255,6 +255,10 @@ def serialize_inventory(item: Inventory, include_raw_rows: bool = True) -> Dict:
 
 def get_inventory_page(db: Session, pageNo: int = 1, pageSize: int = 20,
                        sku: Optional[str] = None,
+                       owner: Optional[str] = None,
+                       remark: Optional[str] = None,
+                       stock_qty_min: Optional[float] = None,
+                       stock_qty_max: Optional[float] = None,
                        warehouse_id: Optional[int] = None,
                        warehouse_ids: Optional[List[int]] = None,
                        wh_type: Optional[str] = None,
@@ -271,6 +275,9 @@ def get_inventory_page(db: Session, pageNo: int = 1, pageSize: int = 20,
     """
     分页查询库存。
     sku: 模糊搜索 SKU 或中英文名称
+    owner: 模糊搜索责任人（多人用 + 连接，包含匹配）
+    remark: 模糊搜索备注（包含匹配）
+    stock_qty_min / stock_qty_max: 可用库存区间（>= min / <= max，可只传一端）
     warehouse_id: 按单仓库筛选（旧参数，保留兼容）
     warehouse_ids: 按仓库 id 多选筛选（仓库 tag 选择器传参，IN 匹配）
     wh_type: 按仓库类型筛选（domestic/overseas）
@@ -328,6 +335,18 @@ def get_inventory_page(db: Session, pageNo: int = 1, pageSize: int = 20,
             Inventory.name_cn.ilike(f"%{sku}%") |
             Inventory.name_en.ilike(f"%{sku}%")
         )
+    if owner and owner.strip():
+        # 责任人模糊匹配：包含即命中（多人用 + 连接，搜其中任意一人也能查到）
+        query = query.filter(Inventory.owner.ilike(f"%{owner.strip()}%"))
+    if remark and remark.strip():
+        # 备注模糊匹配：包含即命中
+        query = query.filter(Inventory.remark.ilike(f"%{remark.strip()}%"))
+    if stock_qty_min is not None:
+        # 可用库存区间下限：stock_qty >= min
+        query = query.filter(Inventory.stock_qty >= stock_qty_min)
+    if stock_qty_max is not None:
+        # 可用库存区间上限：stock_qty <= max
+        query = query.filter(Inventory.stock_qty <= stock_qty_max)
     if warehouse_id:
         query = query.filter(Inventory.warehouse_id == warehouse_id)
     if warehouse_ids:

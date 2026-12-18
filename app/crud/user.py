@@ -112,7 +112,7 @@ def get_users_page(db: Session, pageNo: int = 1, pageSize: int = 20,
     )
     member_count = total - admin_count
 
-    # 当前页数据
+    # 当前页数据：按 id 升序（姓名为 admin 的账号 id 已固定为 1，天然排第一）
     users = (
         query.order_by(User.id)
         .offset((pageNo - 1) * pageSize)

@@ -75,13 +75,14 @@ class UnifiedResponseMiddleware(BaseHTTPMiddleware):
                 media_type=response.media_type,
             )
 
-        # 已经是统一格式的不重复包装（比如异常处理器已处理）
+        # 已经是统一格式的不重复包装（比如异常处理器/限流中间件已处理）
         if isinstance(data, dict) and "code" in data and "success" in data:
-            # 未认证/无权限的响应保持原始 HTTP 状态码（401/403）
-            if not data.get("success") and response.status_code in (401, 403):
+            # 未认证/无权限/限流响应保持原始 HTTP 状态码（401/403/429），并保留原有响应头（如 Retry-After / X-RateLimit-*）
+            if not data.get("success") and response.status_code in (401, 403, 429):
                 return Response(
                     content=json.dumps(data, ensure_ascii=False, default=str),
                     status_code=response.status_code,
+                    headers=dict(response.headers),
                     media_type="application/json",
                 )
             return Response(
@@ -121,8 +122,8 @@ class UnifiedResponseMiddleware(BaseHTTPMiddleware):
                 "success": False,
                 "message": message or "请求失败",
             }
-            # 401（未认证）和 403（无权限）保持原始 HTTP 状态码，其余统一 200
-            resp_status = response.status_code if response.status_code in (401, 403) else 200
+            # 401（未认证）/ 403（无权限）/ 429（限流）保持原始 HTTP 状态码，其余统一 200
+            resp_status = response.status_code if response.status_code in (401, 403, 429) else 200
             return JSONResponse(content=wrapped, status_code=resp_status)
 
         # 成功响应，包装成统一格式

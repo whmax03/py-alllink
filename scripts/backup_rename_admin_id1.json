@@ -1,0 +1,233 @@
+{
+  "created_at": "2026-12-17T13:34:36.037010",
+  "users": [
+    {
+      "id": 1,
+      "name": "韩威海",
+      "email": "13116700755@163.com"
+    },
+    {
+      "id": 3,
+      "name": "测试用户",
+      "email": "test@example.com"
+    },
+    {
+      "id": 4,
+      "name": "admin",
+      "email": "admin@alllink.com"
+    },
+    {
+      "id": 5,
+      "name": "11用户",
+      "email": "11@qq.com"
+    }
+  ],
+  "user_roles": [
+    {
+      "id": 1,
+      "user_id": 1,
+      "role_id": 1
+    },
+    {
+      "id": 3,
+      "user_id": 4,
+      "role_id": 1
+    },
+    {
+      "id": 41,
+      "user_id": 3,
+      "role_id": 3
+    },
+    {
+      "id": 50,
+      "user_id": 5,
+      "role_id": 3
+    }
+  ],
+  "user_name_change_logs": [
+    {
+      "id": 3,
+      "user_id": 5,
+      "operator_id": 4,
+      "old_name": "11",
+      "new_name": "112"
+    },
+    {
+      "id": 4,
+      "user_id": 5,
+      "operator_id": 4,
+      "old_name": "112",
+      "new_name": "11用户"
+    }
+  ],
+  "inventory_export_logs": [
+    {
+      "id": 17,
+      "user_id": 4,
+      "user_name": "admin",
+      "user_email": "admin@alllink.com"
+    },
+    {
+      "id": 18,
+      "user_id": 4,
+      "user_name": "admin",
+      "user_email": "admin@alllink.com"
+    },
+    {
+      "id": 21,
+      "user_id": 4,
+      "user_name": "admin",
+      "user_email": "admin@alllink.com"
+    },
+    {
+      "id": 22,
+      "user_id": 5,
+      "user_name": "112",
+      "user_email": "11@qq.com"
+    },
+    {
+      "id": 23,
+      "user_id": 4,
+      "user_name": "admin",
+      "user_email": "admin@alllink.com"
+    },
+    {
+      "id": 24,
+      "user_id": 4,
+      "user_name": "admin",
+      "user_email": "admin@alllink.com"
+    },
+    {
+      "id": 25,
+      "user_id": 4,
+      "user_name": "admin",
+      "user_email": "admin@alllink.com"
+    },
+    {
+      "id": 26,
+      "user_id": 4,
+      "user_name": "admin",
+      "user_email": "admin@alllink.com"
+    },
+    {
+      "id": 27,
+      "user_id": 4,
+      "user_name": "admin",
+      "user_email": "admin@alllink.com"
+    },
+    {
+      "id": 28,
+      "user_id": 5,
+      "user_name": "11用户",
+      "user_email": "11@qq.com"
+    },
+    {
+      "id": 29,
+      "user_id": 4,
+      "user_name": "admin",
+      "user_email": "admin@alllink.com"
+    },
+    {
+      "id": 30,
+      "user_id": 4,
+      "user_name": "admin",
+      "user_email": "admin@alllink.com"
+    },
+    {
+      "id": 31,
+      "user_id": 4,
+      "user_name": "admin",
+      "user_email": "admin@alllink.com"
+    },
+    {
+      "id": 32,
+      "user_id": 4,
+      "user_name": "admin",
+      "user_email": "admin@alllink.com"
+    },
+    {
+      "id": 33,
+      "user_id": 4,
+      "user_name": "admin",
+      "user_email": "admin@alllink.com"
+    },
+    {
+      "id": 34,
+      "user_id": 4,
+      "user_name": "admin",
+      "user_email": "admin@alllink.com"
+    },
+    {
+      "id": 35,
+      "user_id": 4,
+      "user_name": "admin",
+      "user_email": "admin@alllink.com"
+    },
+    {
+      "id": 36,
+      "user_id": 1,
+      "user_name": "韩威海",
+      "user_email": "13116700755@163.com"
+    },
+    {
+      "id": 37,
+      "user_id": 1,
+      "user_name": "韩威海",
+      "user_email": "13116700755@163.com"
+    },
+    {
+      "id": 38,
+      "user_id": 4,
+      "user_name": "admin",
+      "user_email": "admin@alllink.com"
+    },
+    {
+      "id": 39,
+      "user_id": 4,
+      "user_name": "admin",
+      "user_email": "admin@alllink.com"
+    },
+    {
+      "id": 40,
+      "user_id": 4,
+      "user_name": "admin",
+      "user_email": "admin@alllink.com"
+    },
+    {
+      "id": 41,
+      "user_id": 4,
+      "user_name": "admin",
+      "user_email": "admin@alllink.com"
+    },
+    {
+      "id": 42,
+      "user_id": 4,
+      "user_name": "admin",
+      "user_email": "admin@alllink.com"
+    },
+    {
+      "id": 43,
+      "user_id": 4,
+      "user_name": "admin",
+      "user_email": "admin@alllink.com"
+    },
+    {
+      "id": 44,
+      "user_id": 4,
+      "user_name": "admin",
+      "user_email": "admin@alllink.com"
+    },
+    {
+      "id": 45,
+      "user_id": 4,
+      "user_name": "admin",
+      "user_email": "admin@alllink.com"
+    }
+  ],
+  "mapping": {
+    "4": 1,
+    "1": 2,
+    "3": 3,
+    "5": 4
+  }
+}

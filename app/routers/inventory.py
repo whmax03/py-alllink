@@ -392,8 +392,8 @@ def update_remark(
     remark = data.get("remark")
     if remark is not None and not isinstance(remark, str):
         raise HTTPException(status_code=400, detail="remark 必须为字符串")
-    if remark is not None and len(remark) > 500:
-        raise HTTPException(status_code=400, detail="备注最长 500 字符")
+    if remark is not None and len(remark) > 100:
+        raise HTTPException(status_code=400, detail="备注最长 100 字符")
     inv = crud_inventory.update_inventory_remark(db, inventory_id, remark)
     if not inv:
         raise HTTPException(status_code=404, detail="库存记录不存在")
@@ -460,6 +460,9 @@ def list_domestic(
     pageNo: int = Query(1, ge=1),
     pageSize: int = Query(20, ge=1, le=500),
     sku: Optional[str] = Query(None, description="模糊搜索SKU或名称"),
+    remark: Optional[str] = Query(None, description="模糊搜索备注"),
+    stock_qty_min: Optional[float] = Query(None, description="可用库存区间下限（>= min，数字）"),
+    stock_qty_max: Optional[float] = Query(None, description="可用库存区间上限（<= max，数字）"),
     platform: Optional[List[str]] = Query(None, description="按平台多选筛选（可重复传参）"),
     country: Optional[List[str]] = Query(None, description="按国家多选筛选（可重复传参）"),
     warehouse_type: Optional[List[str]] = Query(None, description="按数据来源文件名多选筛选（可重复传参）"),
@@ -477,13 +480,16 @@ def list_domestic(
     - warehouse_type: 按数据来源文件名多选筛选
     - warehouse_ids: 按仓库 id 多选筛选（仓库 tag 选择器传参）
     - sku: 模糊搜索SKU或名称
+    - remark: 模糊搜索备注（包含匹配）
+    - stock_qty_min / stock_qty_max: 可用库存区间（>= min / <= max，仅数字）
     - sort_by + sort_order: 排序（如 stock_qty + asc 按可用库存升序）
     - include_inactive: 是否把「已下架」的行也查出来（默认不含）
     返回数据按当前用户角色平台+子权限两级强制过滤。
     """
     scope = crud_rbac.get_visible_scope(db, current_user.id)
     items, total, stock_sum, wh_count, sku_num = crud_inventory.get_inventory_page(
-        db, pageNo=pageNo, pageSize=pageSize, sku=sku,
+        db, pageNo=pageNo, pageSize=pageSize, sku=sku, remark=remark,
+        stock_qty_min=stock_qty_min, stock_qty_max=stock_qty_max,
         wh_type="domestic", platform=platform, country=country,
         warehouse_type=warehouse_type, warehouse_ids=warehouse_ids, scope=scope,
         sort_by=sort_by, sort_order=sort_order,
@@ -499,6 +505,10 @@ def list_overseas(
     pageNo: int = Query(1, ge=1),
     pageSize: int = Query(20, ge=1, le=500),
     sku: Optional[str] = Query(None, description="模糊搜索SKU或名称"),
+    owner: Optional[str] = Query(None, description="模糊搜索责任人"),
+    remark: Optional[str] = Query(None, description="模糊搜索备注"),
+    stock_qty_min: Optional[float] = Query(None, description="可用库存区间下限（>= min，数字）"),
+    stock_qty_max: Optional[float] = Query(None, description="可用库存区间上限（<= max，数字）"),
     platform: Optional[List[str]] = Query(None, description="按平台多选筛选（可重复传参）"),
     country: Optional[List[str]] = Query(None, description="按国家多选筛选（可重复传参）"),
     warehouse_type: Optional[List[str]] = Query(None, description="按数据来源文件名多选筛选（可重复传参）"),
@@ -516,13 +526,17 @@ def list_overseas(
     - warehouse_type: 按数据来源文件名多选筛选（如 "中邮英国" 对应 海外仓/亚马逊/中邮英国.xlsx）
     - warehouse_ids: 按仓库 id 多选筛选（仓库 tag 选择器传参）
     - sku: 模糊搜索SKU或名称
+    - owner: 模糊搜索责任人（包含匹配，多人用 + 连接）
+    - remark: 模糊搜索备注（包含匹配）
+    - stock_qty_min / stock_qty_max: 可用库存区间（>= min / <= max，仅数字）
     - sort_by + sort_order: 排序（如 stock_qty + desc 按可用库存降序）
     - include_inactive: 是否把「已下架」的行也查出来（默认不含）
     返回数据按当前用户角色平台+子权限两级强制过滤。
     """
     scope = crud_rbac.get_visible_scope(db, current_user.id)
     items, total, stock_sum, wh_count, sku_num = crud_inventory.get_inventory_page(
-        db, pageNo=pageNo, pageSize=pageSize, sku=sku,
+        db, pageNo=pageNo, pageSize=pageSize, sku=sku, owner=owner, remark=remark,
+        stock_qty_min=stock_qty_min, stock_qty_max=stock_qty_max,
         wh_type="overseas", platform=platform, country=country,
         warehouse_type=warehouse_type, warehouse_ids=warehouse_ids, scope=scope,
         sort_by=sort_by, sort_order=sort_order,
@@ -668,6 +682,10 @@ def _build_export(scope: str, params: dict, db: Session, current_user: User):
     _, total, _, _, _ = crud_inventory.get_inventory_page(
         db, pageNo=1, pageSize=1,
         sku=params.get("sku") if mode != "all" else None,
+        owner=params.get("owner") if mode != "all" else None,
+        remark=params.get("remark") if mode != "all" else None,
+        stock_qty_min=params.get("stock_qty_min") if mode != "all" else None,
+        stock_qty_max=params.get("stock_qty_max") if mode != "all" else None,
         wh_type=scope,
         platform=params.get("platform") if mode != "all" else None,
         country=params.get("country") if mode != "all" else None,
@@ -682,6 +700,10 @@ def _build_export(scope: str, params: dict, db: Session, current_user: User):
     filters_desc = {
         k: v for k, v in {
             "sku": params.get("sku"),
+            "owner": params.get("owner"),
+            "remark": params.get("remark"),
+            "stock_qty_min": params.get("stock_qty_min"),
+            "stock_qty_max": params.get("stock_qty_max"),
             "platform": params.get("platform"),
             "country": params.get("country"),
             "warehouse_type": params.get("warehouse_type"),
@@ -711,6 +733,10 @@ def _build_export(scope: str, params: dict, db: Session, current_user: User):
             sheet_title="国内仓" if scope == "domestic" else "海外仓",
             allowed_platforms=scope_filter,
             sku=params.get("sku"),
+            owner=params.get("owner"),
+            remark=params.get("remark"),
+            stock_qty_min=params.get("stock_qty_min"),
+            stock_qty_max=params.get("stock_qty_max"),
             platform=params.get("platform"),
             country=params.get("country"),
             warehouse_type=params.get("warehouse_type"),
@@ -749,6 +775,9 @@ def _build_export(scope: str, params: dict, db: Session, current_user: User):
 def export_domestic(
     mode: str = Query("filtered", description="all=全量 / filtered=按筛选"),
     sku: Optional[str] = Query(None, description="模糊搜索SKU或名称"),
+    remark: Optional[str] = Query(None, description="模糊搜索备注"),
+    stock_qty_min: Optional[float] = Query(None, description="可用库存区间下限（>= min，数字）"),
+    stock_qty_max: Optional[float] = Query(None, description="可用库存区间上限（<= max，数字）"),
     platform: Optional[List[str]] = Query(None, description="按平台多选筛选（可重复传参）"),
     country: Optional[List[str]] = Query(None, description="按国家多选筛选（可重复传参）"),
     warehouse_type: Optional[List[str]] = Query(None, description="按数据来源文件名多选筛选（可重复传参）"),
@@ -765,7 +794,7 @@ def export_domestic(
     - sort_by/sort_order 与页面当前排序保持一致
     """
     return _build_export("domestic", {
-        "mode": mode, "sku": sku, "platform": platform,
+        "mode": mode, "sku": sku, "remark": remark, "stock_qty_min": stock_qty_min, "stock_qty_max": stock_qty_max, "platform": platform,
         "country": country, "warehouse_type": warehouse_type,
         "warehouse_ids": warehouse_ids,
         "sort_by": sort_by, "sort_order": sort_order,
@@ -776,6 +805,10 @@ def export_domestic(
 def export_overseas(
     mode: str = Query("filtered", description="all=全量 / filtered=按筛选"),
     sku: Optional[str] = Query(None, description="模糊搜索SKU或名称"),
+    owner: Optional[str] = Query(None, description="模糊搜索责任人"),
+    remark: Optional[str] = Query(None, description="模糊搜索备注"),
+    stock_qty_min: Optional[float] = Query(None, description="可用库存区间下限（>= min，数字）"),
+    stock_qty_max: Optional[float] = Query(None, description="可用库存区间上限（<= max，数字）"),
     platform: Optional[List[str]] = Query(None, description="按平台多选筛选（可重复传参）"),
     country: Optional[List[str]] = Query(None, description="按国家多选筛选（可重复传参）"),
     warehouse_type: Optional[List[str]] = Query(None, description="按数据来源文件名多选筛选（可重复传参）"),
@@ -790,7 +823,8 @@ def export_overseas(
     参数口径与 /inventory/overseas 查询完全一致，含 platform 多选与 warehouse_ids。
     """
     return _build_export("overseas", {
-        "mode": mode, "sku": sku, "platform": platform,
+        "mode": mode, "sku": sku, "owner": owner, "remark": remark, "stock_qty_min": stock_qty_min, "stock_qty_max": stock_qty_max,
+        "platform": platform,
         "country": country, "warehouse_type": warehouse_type,
         "warehouse_ids": warehouse_ids,
         "sort_by": sort_by, "sort_order": sort_order,

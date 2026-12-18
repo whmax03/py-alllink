@@ -103,6 +103,10 @@ def export_inventory_xlsx(
     sheet_title: str,
     allowed_platforms: Optional[Union[List[str], dict]],
     sku: Optional[str] = None,
+    owner: Optional[str] = None,
+    remark: Optional[str] = None,
+    stock_qty_min: Optional[float] = None,
+    stock_qty_max: Optional[float] = None,
     platform: Optional[List[str]] = None,
     country: Optional[List[str]] = None,
     warehouse_type: Optional[List[str]] = None,
@@ -131,6 +135,10 @@ def export_inventory_xlsx(
 
     use_filters = mode != "all"
     sku_f = sku if use_filters else None
+    owner_f = owner if use_filters else None
+    remark_f = remark if use_filters else None
+    stock_qty_min_f = stock_qty_min if use_filters else None
+    stock_qty_max_f = stock_qty_max if use_filters else None
     platform_f = platform if use_filters else None
     country_f = country if use_filters else None
     wt_f = warehouse_type if use_filters else None
@@ -138,7 +146,8 @@ def export_inventory_xlsx(
 
     # 先按当前条件取总数，判断是否超上限（count 很轻，不需要把所有行读出来）
     _, total, _, _, _ = crud_inventory.get_inventory_page(
-        db, pageNo=1, pageSize=1, sku=sku_f,
+        db, pageNo=1, pageSize=1, sku=sku_f, owner=owner_f, remark=remark_f,
+        stock_qty_min=stock_qty_min_f, stock_qty_max=stock_qty_max_f,
         wh_type=scope, platform=platform_f, country=country_f,
         warehouse_type=wt_f, warehouse_ids=wh_ids_f, scope=perm_scope, allowed_platforms=plat_list,
     )
@@ -171,7 +180,8 @@ def export_inventory_xlsx(
     page_no = 1
     while written < total:
         items, _, _, _, _ = crud_inventory.get_inventory_page(
-            db, pageNo=page_no, pageSize=CHUNK_SIZE, sku=sku_f,
+            db, pageNo=page_no, pageSize=CHUNK_SIZE, sku=sku_f, owner=owner_f, remark=remark_f,
+            stock_qty_min=stock_qty_min_f, stock_qty_max=stock_qty_max_f,
             wh_type=scope, platform=platform_f, country=country_f,
             warehouse_type=wt_f, warehouse_ids=wh_ids_f, scope=perm_scope, allowed_platforms=plat_list,
             sort_by=sort_by, sort_order=sort_order,
@@ -179,7 +189,9 @@ def export_inventory_xlsx(
         if not items:
             break
         for item in items:
-            wh_label = (item.get("warehouse") or {}).get("warehouse_type") or ""
+            warehouse = item.get("warehouse") or {}
+            # 与页面展示保持一致：仓库类型列渲染 warehouse.code（显示仓名）
+            wh_label = warehouse.get("code") or warehouse.get("name") or warehouse.get("warehouse_type") or ""
             ws.append([written + 1] + _row_to_values(item, columns, wh_label))
             written += 1
         page_no += 1
